@@ -1,0 +1,16 @@
+{
+  "file-preview-tracker": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node dist/track-hook.cjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

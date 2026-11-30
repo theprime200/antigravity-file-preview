@@ -1,0 +1,42 @@
+{
+  "name": "antigravity-file-preview",
+  "version": "2.4.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Antigravity side-pane multi-format file preview & ephemeral side Q&A plugin (UI Sidecar + MCP App)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/theprime200/antigravity-file-preview.git"
+  },
+  "scripts": {
+    "build:ui": "vite build",
+    "build:sidecar-ui": "node -e \"process.env.BUILD_TARGET='sidecar'; import('vite').then(v => v.build())\"",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "npm run build:ui && npm run build:sidecar-ui && npm run build:server",
+    "deploy": "npm run build && node scripts/deploy-plugin.mjs",
+    "test:server": "node scripts/test-server.mjs",
+    "doctor": "node scripts/doctor.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.1",
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "docx-preview": "^0.4.1",
+    "highlight.js": "^11.11.1",
+    "jszip": "^3.10.1",
+    "katex": "^0.16.21",
+    "mammoth": "^1.9.0",
+    "marked": "^15.0.7",
+    "pdfjs-dist": "^4.10.38",
+    "pptx-preview": "^1.0.7",
+    "xlsx": "^0.18.5",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "esbuild": "^0.25.1",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}

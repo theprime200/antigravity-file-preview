@@ -1,0 +1,20 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+*.tmp
+*.bak
+
+# Local secrets / user provider configs
+.env
+.env.*
+qa-provider.json
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,21 @@
+{
+  "command": "node.exe",
+  "args": ["sidecar.cjs"],
+  "restart_policy": "always",
+  "display_name": "文件预览",
+  "description": "在侧边栏直接预览当前对话内生成或引用的各类文件（严格按对话隔离），支持对话内点击链接一键打开。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "文件预览",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "文件预览"
+      }
+    ]
+  }
+}
