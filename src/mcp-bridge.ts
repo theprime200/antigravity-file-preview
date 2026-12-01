@@ -317,7 +317,8 @@ export class McpAppBridge {
     let offset = 0;
     let totalLoaded = 0;
 
-    while (offset < totalSize || (totalSize === 0 && offset === 0)) {
+    let expectedSize = totalSize;
+    while (offset < expectedSize || (expectedSize === 0 && offset === 0)) {
       const res = await this.callTool<{
         offset: number;
         length: number;
@@ -331,11 +332,14 @@ export class McpAppBridge {
         encoding: 'base64',
       });
 
+      if (res.totalSize && res.totalSize > expectedSize) {
+        expectedSize = res.totalSize;
+      }
       const bin = base64ToUint8Array(res.data);
       chunks.push(bin);
       totalLoaded += bin.length;
       offset += res.length;
-      onProgress?.(totalLoaded, res.totalSize || totalSize);
+      onProgress?.(totalLoaded, res.totalSize || expectedSize);
 
       if (!res.hasMore || res.length === 0) break;
     }

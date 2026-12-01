@@ -49,6 +49,7 @@ export interface RenderDispatchContext {
   onFontSizeChange: (sz: number) => void;
   onStatusChanged?: () => void;
   onToast: (msg: string) => void;
+  onAskSlide?: (info: { slideNumber: number; slideCount: number; title: string; text: string }) => void;
 }
 
 export interface RenderMountResult {
@@ -323,6 +324,8 @@ export async function mountFileTab(
       fileName: cur.name,
       initialSlide: cur.initialPage ?? 1,
       fallbackSlides: cur.pptxSlides,
+      onAskSlide: ctx.onAskSlide,
+      onToast: ctx.onToast,
       onLoadFallbackSlides:
         tab.isLocalDrop || !bridge.canCallServerTools()
           ? undefined

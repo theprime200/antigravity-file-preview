@@ -9,6 +9,7 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import { readPreviewBinarySlice } from './emf-helper.js';
 import {
   detectFileKind,
   readFileSlice,
@@ -824,7 +825,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         const offset = Math.max(0, Number(args.offset ?? 0));
         const length = Math.min(Math.max(1, Number(args.length ?? DEFAULT_BINARY_CHUNK)), 512 * 1024);
         const encoding = args.encoding === 'utf8' ? 'utf8' : 'base64';
-        const { buffer, totalSize } = readFileSlice(filePath, offset, length);
+        const { buffer, totalSize } =
+          (encoding === 'base64' ? await readPreviewBinarySlice(filePath, offset, length) : null) ??
+          readFileSlice(filePath, offset, length);
         return okResult('ok', {
           offset,
           length: buffer.length,

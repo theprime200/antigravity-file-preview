@@ -4,6 +4,7 @@ import JSZip from 'jszip';
 import mammoth from 'mammoth';
 import * as XLSX from 'xlsx';
 import YAML from 'yaml';
+import { prepareOfficeBinaryForPreview } from './emf-helper.js';
 import { detectFileKind, readFileSlice, sniffIsTextBuffer, toFileUri } from './file-utils.js';
 import type {
   ArchiveEntry,
@@ -636,7 +637,17 @@ export async function inspectFile(
     ) {
       base.chunkSize = DEFAULT_BINARY_CHUNK;
       const inlineCap = isTrajectory ? 220 * 1024 : DEFAULT_BINARY_INLINE_MAX;
-      if (st.size <= inlineCap) {
+      const preparedOffice =
+        !isTrajectory && (kind === 'pptx' || kind === 'docx')
+          ? await prepareOfficeBinaryForPreview(filePath)
+          : null;
+      if (preparedOffice) {
+        if (preparedOffice.length <= inlineCap) {
+          base.base64 = preparedOffice.toString('base64');
+        } else {
+          base.needsFetch = true;
+        }
+      } else if (st.size <= inlineCap) {
         const buf = readFileSync(filePath);
         base.base64 = buf.toString('base64');
       } else {

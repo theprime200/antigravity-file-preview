@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import { readPreviewBinarySlice } from './emf-helper.js';
 import { readFileSlice, resolveInputPath } from './file-utils.js';
 import {
   DEFAULT_BINARY_CHUNK,
@@ -320,7 +321,9 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
     const offset = Math.max(0, Number(url.searchParams.get('offset') ?? 0));
     const length = Math.min(Math.max(1, Number(url.searchParams.get('length') ?? DEFAULT_BINARY_CHUNK)), 512 * 1024);
     const encoding = url.searchParams.get('encoding') === 'utf8' ? 'utf8' : 'base64';
-    const { buffer, totalSize } = readFileSlice(resolved, offset, length);
+    const { buffer, totalSize } =
+      (encoding === 'base64' ? await readPreviewBinarySlice(resolved, offset, length) : null) ??
+      readFileSlice(resolved, offset, length);
     return sendJson(res, 200, {
       offset,
       length: buffer.length,

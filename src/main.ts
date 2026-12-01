@@ -621,6 +621,17 @@ async function renderViewport(): Promise<void> {
       },
       onStatusChanged: () => renderStatusBar(),
       onToast: showToast,
+      onAskSlide: (info) => {
+        sideQa?.attachCapture(
+          {
+            kind: 'text',
+            text: info.text.slice(0, 1800),
+            locationLabel: `第 ${info.slideNumber}/${info.slideCount} 页 · ${info.title}`,
+            page: info.slideNumber,
+          },
+          true,
+        );
+      },
     });
     activeViewCleanup = res.cleanup ?? null;
     activeFocusFind = res.focusFind ?? null;

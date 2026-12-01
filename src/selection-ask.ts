@@ -67,6 +67,12 @@ function detectLocationFromElement(el: Element | null, contentHost: HTMLElement)
     if (activeTab) return { label: `工作表 ${activeTab}` };
   }
 
+  const pptxCard = el.closest<HTMLElement>('[data-slide]');
+  if (pptxCard) {
+    const sn = Number(pptxCard.dataset.slide);
+    if (Number.isFinite(sn) && sn > 0) return { label: `第 ${sn} 页幻灯片`, page: sn };
+  }
+
   const slideCard = el.closest('.fp-slide-card');
   if (slideCard) {
     const badge = slideCard.querySelector('.fp-badge')?.textContent?.trim();

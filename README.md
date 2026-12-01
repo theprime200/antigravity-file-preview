@@ -11,7 +11,7 @@
 - **高质量离线多格式渲染（零外网 CDN 依赖）**：
   - **PDF (`mozilla/pdf.js` v4)**：内置离线中文字体 `standard_fonts` 与 CJK `cmaps`，支持可选文字层（`TextLayer`）、高 DPI 缩放、旋转与单页跳转。
   - **Word `.docx` (`VolodymyrBaydalka/docxjs` `docx-preview`)**：原生分页排版还原（含满幅封面背景图层级、三线表、纵横向合并单元格、页眉页脚与内嵌图片），窄屏自动适应宽度，并支持一键切换 Mammoth 兼容文本视图。
-  - **PowerPoint `.pptx` (`501351981/pptx-preview`)**：真实幻灯片图形渲染，支持滚动浏览 / 单页演示 / 结构大纲与演讲者备注。
+  - **PowerPoint `.pptx` (`501351981/pptx-preview` + Codex 演示工作台)**：悬浮可折叠左侧缩略图栏（`N slides` 实时微缩图 + 蓝色高亮框）、深色居中大画布自动 `适应窗口` 缩放、`▶` 全屏演示、`问本页` 快捷侧边提问、连续滚动与大纲切换；并内置 OOXML `<a:defRPr>` 字体/配色高保真修复及 Windows 原生 `.emf/.wmf` 矢量电路图高清内存转 PNG。
   - **Excel `.xlsx` / CSV (`SheetJS`)**：支持合并单元格（`rowspan` / `colspan`）、列宽还原、多 Sheet 切换、筛选排序与单元格详情。
   - **Markdown + 公式 + 本地相对图片**：GFM + KaTeX 数学公式 + `highlight.js` 语法高亮 + 自动加载同对话相对路径图片。
   - **更多格式**：Jupyter `.ipynb`、图片 / SVG（缩放、平移、旋转）、JSON / YAML 树形视图、HTML 沙盒、音视频、ZIP 压缩包浏览、源代码与 HEX 十六进制检查器。

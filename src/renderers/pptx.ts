@@ -1,23 +1,252 @@
+import JSZip from 'jszip';
 import { init as initPptxPreview } from 'pptx-preview';
 import type { PptxSlide } from '../../server/types.js';
 import { escapeHtml } from '../utils.js';
 import { mountPptxView } from './office.js';
+
+export interface PptxAskSlidePayload {
+  slideNumber: number;
+  slideCount: number;
+  title: string;
+  text: string;
+}
 
 export interface PptxPreviewOptions {
   fileName: string;
   initialSlide?: number;
   fallbackSlides?: PptxSlide[];
   onLoadFallbackSlides?: () => Promise<PptxSlide[]>;
+  onAskSlide?: (info: PptxAskSlidePayload) => void;
+  onToast?: (msg: string) => void;
 }
 
 export interface PptxMountCleanup {
   destroy: () => void;
 }
 
+type PptxViewMode = 'studio' | 'list' | 'outline';
+type PptxZoomMode = 'fit-window' | 'fit-width' | 'manual';
+
+const DRAWINGML_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+const RPR_INHERIT_ATTRS = ['sz', 'b', 'i', 'u', 'strike', 'baseline', 'spc', 'kern'] as const;
+const RPR_FILL_TAGS = new Set(['solidFill', 'noFill', 'gradFill', 'blipFill', 'pattFill', 'grpFill']);
+const RPR_FONT_TAGS = ['latin', 'ea', 'cs'] as const;
+
+function localTag(el: Element): string {
+  return el.localName || el.nodeName.split(':').pop() || '';
+}
+
+function directChildByLocalName(parent: Element | null | undefined, name: string): Element | null {
+  if (!parent) return null;
+  for (let i = 0; i < parent.children.length; i++) {
+    const ch = parent.children[i];
+    if (localTag(ch) === name) return ch;
+  }
+  return null;
+}
+
+function directChildrenByLocalName(parent: Element | null | undefined, name: string): Element[] {
+  if (!parent) return [];
+  const out: Element[] = [];
+  for (let i = 0; i < parent.children.length; i++) {
+    const ch = parent.children[i];
+    if (localTag(ch) === name) out.push(ch);
+  }
+  return out;
+}
+
+function hexLuminance(hex: string): number {
+  const clean = hex.replace(/^#/, '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return 0;
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function isShapeLightFillWithLightFontRef(txBody: Element): boolean {
+  const sp = txBody.parentElement;
+  if (!sp || localTag(sp) !== 'sp') return false;
+  const spPr = directChildByLocalName(sp, 'spPr');
+  const style = directChildByLocalName(sp, 'style');
+  if (!spPr || !style) return false;
+
+  const solidFill = directChildByLocalName(spPr, 'solidFill');
+  const srgb = directChildByLocalName(solidFill, 'srgbClr');
+  const val = srgb?.getAttribute('val') || '';
+  if (!val || hexLuminance(val) < 0.72) return false;
+
+  const fontRef = directChildByLocalName(style, 'fontRef');
+  const scheme = directChildByLocalName(fontRef, 'schemeClr');
+  const schemeVal = scheme?.getAttribute('val') || '';
+  return schemeVal === 'lt1' || schemeVal === 'bg1';
+}
+
+function applyDefRPrToRun(doc: XMLDocument, runEl: Element, sources: Element[], forceDarkInk: boolean): boolean {
+  let rPr = directChildByLocalName(runEl, 'rPr');
+  let changed = false;
+
+  const ensureRPr = (): Element => {
+    if (!rPr) {
+      rPr = doc.createElementNS(DRAWINGML_NS, 'a:rPr');
+      runEl.insertBefore(rPr, runEl.firstChild);
+      changed = true;
+    }
+    return rPr;
+  };
+
+  // Merge attributes from highest-priority source down (sources ordered high -> low)
+  for (const attr of RPR_INHERIT_ATTRS) {
+    if (rPr?.hasAttribute(attr)) continue;
+    for (const src of sources) {
+      const v = src.getAttribute(attr);
+      if (v !== null) {
+        ensureRPr().setAttribute(attr, v);
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  // Merge solidFill if run has no explicit fill
+  const hasFill = rPr
+    ? Array.from(rPr.children).some((c) => RPR_FILL_TAGS.has(localTag(c)))
+    : false;
+  if (!hasFill) {
+    let copiedFill = false;
+    for (const src of sources) {
+      const srcFill = directChildByLocalName(src, 'solidFill');
+      if (srcFill) {
+        const target = ensureRPr();
+        target.insertBefore(srcFill.cloneNode(true), target.firstChild);
+        copiedFill = true;
+        changed = true;
+        break;
+      }
+    }
+    if (!copiedFill && forceDarkInk) {
+      const target = ensureRPr();
+      const sf = doc.createElementNS(DRAWINGML_NS, 'a:solidFill');
+      const clr = doc.createElementNS(DRAWINGML_NS, 'a:srgbClr');
+      clr.setAttribute('val', '1F2937');
+      sf.appendChild(clr);
+      target.insertBefore(sf, target.firstChild);
+      changed = true;
+    }
+  }
+
+  // Merge font family tags (latin / ea / cs)
+  for (const tag of RPR_FONT_TAGS) {
+    if (rPr && directChildByLocalName(rPr, tag)) continue;
+    for (const src of sources) {
+      const srcFont = directChildByLocalName(src, tag);
+      if (srcFont) {
+        ensureRPr().appendChild(srcFont.cloneNode(true));
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  return changed;
+}
+
 /**
- * High-fidelity PowerPoint (.pptx) previewer powered by `501351981/pptx-preview`.
- * Supports continuous list view, single-slide presentation mode, responsive fit-width scaling,
- * speaker notes drawer, and automatic fallback to structured XML slide cards for minimal decks.
+ * Fix upstream `pptx-preview` limitation where `<a:pPr><a:defRPr>` and `<a:lstStyle>`
+ * default run properties (standard output of `python-pptx` `p.font.size/color/bold/name`)
+ * are ignored, causing white-on-white invisible text and oversized 18pt fallback fonts.
+ */
+async function normalizePptxDefRPr(pptxBytes: Uint8Array): Promise<ArrayBuffer> {
+  try {
+    const zip = await JSZip.loadAsync(pptxBytes);
+    const parser = new DOMParser();
+    const serializer = new XMLSerializer();
+    let anyModified = false;
+
+    const slideFiles = Object.keys(zip.files).filter((k) =>
+      /^ppt\/slides\/slide\d+\.xml$/i.test(k),
+    );
+
+    for (const path of slideFiles) {
+      const entry = zip.file(path);
+      if (!entry) continue;
+      const xmlText = await entry.async('string');
+      if (!xmlText.includes('defRPr') && !xmlText.includes('fontRef')) continue;
+
+      const doc = parser.parseFromString(xmlText, 'application/xml');
+      if (doc.querySelector('parsererror')) continue;
+
+      let fileModified = false;
+      const allElems = doc.getElementsByTagName('*');
+      const txBodies: Element[] = [];
+      for (let i = 0; i < allElems.length; i++) {
+        if (localTag(allElems[i]) === 'txBody') txBodies.push(allElems[i]);
+      }
+
+      for (const txBody of txBodies) {
+        const forceDarkInk = isShapeLightFillWithLightFontRef(txBody);
+        const lstStyle = directChildByLocalName(txBody, 'lstStyle');
+        const lstDefRPr = directChildByLocalName(directChildByLocalName(lstStyle, 'defPPr'), 'defRPr');
+
+        const paragraphs = directChildrenByLocalName(txBody, 'p');
+        for (const p of paragraphs) {
+          const pPr = directChildByLocalName(p, 'pPr');
+          const pDefRPr = directChildByLocalName(pPr, 'defRPr');
+          const lvl = Number(pPr?.getAttribute('lvl') || '0');
+          const lvlPPr = directChildByLocalName(lstStyle, `lvl${lvl + 1}pPr`);
+          const lvlDefRPr = directChildByLocalName(lvlPPr, 'defRPr');
+
+          const sources = [pDefRPr, lvlDefRPr, lstDefRPr].filter((x): x is Element => Boolean(x));
+          if (sources.length === 0 && !forceDarkInk) continue;
+
+          for (let ci = 0; ci < p.children.length; ci++) {
+            const child = p.children[ci];
+            const tag = localTag(child);
+            if (tag === 'r' || tag === 'fld') {
+              if (applyDefRPrToRun(doc, child, sources, forceDarkInk)) {
+                fileModified = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (fileModified) {
+        zip.file(path, serializer.serializeToString(doc));
+        anyModified = true;
+      }
+    }
+
+    if (!anyModified) {
+      return pptxBytes.slice().buffer;
+    }
+    return await zip.generateAsync({ type: 'arraybuffer', compression: 'STORE' });
+  } catch {
+    return pptxBytes.slice().buffer;
+  }
+}
+
+function getSlideTitleAndText(
+  slideEl: HTMLElement | undefined,
+  fallback: PptxSlide | undefined,
+  slideNum: number,
+): { title: string; text: string } {
+  const rawText = (slideEl?.innerText || '').replace(/\r/g, '').trim();
+  const lines = rawText
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const title = fallback?.title?.trim() || lines[0]?.slice(0, 60) || `第 ${slideNum} 页幻灯片`;
+  const text = rawText || (fallback?.paragraphs || []).join('\n');
+  return { title, text };
+}
+
+/**
+ * High-fidelity Codex / Keynote-style PowerPoint (.pptx) Presentation Studio.
+ * - Pre-normalizes OOXML `<a:defRPr>` so `python-pptx` & PowerPoint shapes render 1:1 with sharp colors & sizes.
+ * - Default Studio Mode: matte dark stage, floating collapsible left thumbnail filmstrip (`N slides`),
+ *   large centered active slide with automatic `适应窗口` fit-window scaling, zoom selector, and fullscreen play (`▶`).
+ * - Also supports continuous vertical list view, structured outline view, speaker notes drawer, and one-click slide Q&A.
  */
 export async function mountPptxPreview(
   container: HTMLElement,
@@ -26,23 +255,39 @@ export async function mountPptxPreview(
   options: PptxPreviewOptions,
 ): Promise<PptxMountCleanup> {
   let destroyed = false;
-  let viewMode: 'list' | 'slide' | 'outline' = 'list';
+  let viewMode: PptxViewMode = 'studio';
+  let zoomMode: PptxZoomMode = 'fit-window';
+  let manualScale = 1.0;
+  let currentIndex = Math.max(0, (options.initialSlide ?? 1) - 1);
+  let filmstripOpen = true;
+  let filmstripUserToggled = false;
+  let showNotes = false;
+  let isFullscreen = false;
+
   let previewer: ReturnType<typeof initPptxPreview> | null = null;
   let outlineCleanup: (() => void) | null = null;
   let resizeObserver: ResizeObserver | null = null;
+  let keyHandler: ((e: KeyboardEvent) => void) | null = null;
+  let fullscreenOverlay: HTMLElement | null = null;
   let fallbackSlides = options.fallbackSlides;
-  let showNotes = false;
 
-  const cleanupCurrent = () => {
+  // Cached rendered slides from one-shot high-DPI pptx-preview render
+  let renderedSlides: HTMLElement[] = [];
+  let slideW = 1280;
+  let slideH = 720;
+  let offscreenHost: HTMLElement | null = null;
+
+  const cleanupViewListeners = () => {
     resizeObserver?.disconnect();
     resizeObserver = null;
-    if (previewer) {
-      try {
-        previewer.destroy();
-      } catch {
-        // ignore
-      }
-      previewer = null;
+    if (keyHandler) {
+      window.removeEventListener('keydown', keyHandler);
+      keyHandler = null;
+    }
+    if (fullscreenOverlay) {
+      fullscreenOverlay.remove();
+      fullscreenOverlay = null;
+      isFullscreen = false;
     }
     if (outlineCleanup) {
       try {
@@ -54,6 +299,23 @@ export async function mountPptxPreview(
     }
   };
 
+  const destroyAll = () => {
+    cleanupViewListeners();
+    if (previewer) {
+      try {
+        previewer.destroy();
+      } catch {
+        // ignore
+      }
+      previewer = null;
+    }
+    if (offscreenHost) {
+      offscreenHost.remove();
+      offscreenHost = null;
+    }
+    renderedSlides = [];
+  };
+
   const ensureFallbackSlides = async (): Promise<PptxSlide[]> => {
     if (fallbackSlides && fallbackSlides.length > 0) return fallbackSlides;
     if (options.onLoadFallbackSlides) {
@@ -62,19 +324,72 @@ export async function mountPptxPreview(
     return fallbackSlides ?? [];
   };
 
+  const ensureSlidesRendered = async (): Promise<boolean> => {
+    if (renderedSlides.length > 0) return true;
+
+    const normalizedBuf = await normalizePptxDefRPr(pptxBytes);
+    if (destroyed) return false;
+
+    offscreenHost = document.createElement('div');
+    offscreenHost.style.cssText =
+      'position:fixed;left:-99999px;top:-99999px;width:1280px;visibility:hidden;pointer-events:none;';
+    document.body.appendChild(offscreenHost);
+
+    previewer = initPptxPreview(offscreenHost, {
+      width: 1280,
+      height: 1280,
+      mode: 'list',
+    });
+
+    await previewer.preview(normalizedBuf);
+    if (destroyed) return false;
+
+    const wrappers = Array.from(
+      offscreenHost.querySelectorAll<HTMLElement>('.pptx-preview-slide-wrapper'),
+    );
+    if (wrappers.length === 0) return false;
+
+    const first = wrappers[0];
+    slideW = parseFloat(first.style.width) || first.offsetWidth || 1280;
+    slideH = parseFloat(first.style.height) || first.offsetHeight || 720;
+
+    // Detach each slide wrapper into clean reusable nodes (remove library margin/scroll artifacts)
+    renderedSlides = wrappers.map((w, idx) => {
+      w.style.margin = '0';
+      w.style.position = 'relative';
+      w.style.top = '0';
+      w.style.left = '0';
+      w.style.width = `${slideW}px`;
+      w.style.height = `${slideH}px`;
+      w.style.overflow = 'hidden';
+      w.style.flexShrink = '0';
+      w.dataset.slide = String(idx + 1);
+      return w;
+    });
+
+    if (currentIndex >= renderedSlides.length) {
+      currentIndex = 0;
+    }
+
+    const hasVisualContent = renderedSlides.some(
+      (s) => s.innerText.trim().length > 0 || s.querySelector('svg, img, canvas'),
+    );
+    return hasVisualContent;
+  };
+
   const renderOutlineMode = async (reasonBanner?: string) => {
-    cleanupCurrent();
+    cleanupViewListeners();
     viewMode = 'outline';
     const slides = await ensureFallbackSlides();
     if (destroyed) return;
 
-    const res = mountPptxView(container, subbar, slides, options.initialSlide ?? 1);
+    const res = mountPptxView(container, subbar, slides, currentIndex + 1);
     outlineCleanup = res.destroy;
 
     const backBtn = document.createElement('button');
-    backBtn.className = 'fp-icon-btn';
-    backBtn.textContent = '幻灯片渲染';
-    backBtn.onclick = () => void renderCanvasMode('list');
+    backBtn.className = 'fp-icon-btn primary';
+    backBtn.textContent = '返回幻灯片视图';
+    backBtn.onclick = () => void renderStudioMode();
     subbar.insertBefore(backBtn, subbar.firstChild);
 
     if (reasonBanner) {
@@ -85,157 +400,597 @@ export async function mountPptxPreview(
     }
   };
 
-  const renderCanvasMode = async (mode: 'list' | 'slide') => {
-    cleanupCurrent();
-    viewMode = mode;
-    subbar.innerHTML = '';
-    container.innerHTML = `<div class="fp-center-state"><div>正在渲染幻灯片 (${escapeHtml(options.fileName)})...</div></div>`;
-
-    // Segmented mode toggle
+  const buildModeSeg = (): HTMLElement => {
     const seg = document.createElement('div');
     seg.className = 'fp-seg';
-    const modes: Array<{ key: 'list' | 'slide' | 'outline'; label: string }> = [
-      { key: 'list', label: '列表浏览' },
-      { key: 'slide', label: '单页演示' },
-      { key: 'outline', label: '大纲视图' },
+    const modes: Array<{ key: PptxViewMode; label: string }> = [
+      { key: 'studio', label: '幻灯片' },
+      { key: 'list', label: '连续' },
+      { key: 'outline', label: '大纲' },
     ];
     for (const m of modes) {
       const btn = document.createElement('button');
       btn.textContent = m.label;
       if (viewMode === m.key) btn.className = 'active';
       btn.onclick = () => {
+        if (m.key === viewMode) return;
         if (m.key === 'outline') void renderOutlineMode();
-        else void renderCanvasMode(m.key);
+        else if (m.key === 'list') void renderListMode();
+        else void renderStudioMode();
       };
       seg.appendChild(btn);
     }
+    return seg;
+  };
 
-    const slideInfo = document.createElement('span');
-    slideInfo.style.cssText = 'font-size:12px;color:var(--fp-text-secondary);white-space:nowrap;';
-    slideInfo.textContent = 'PPTX 渲染';
+  const renderListMode = async () => {
+    cleanupViewListeners();
+    viewMode = 'list';
+    subbar.innerHTML = '';
 
-    subbar.append(seg, slideInfo);
+    const seg = buildModeSeg();
+    const info = document.createElement('span');
+    info.style.cssText = 'font-size:12px;color:var(--fp-text-secondary);white-space:nowrap;';
+    info.textContent = `共 ${renderedSlides.length} 页 · 连续浏览`;
+    subbar.append(seg, info);
 
+    const scrollArea = document.createElement('div');
+    scrollArea.className = 'fp-scroll-area fp-pptx-list-stage';
+
+    const listCol = document.createElement('div');
+    listCol.className = 'fp-pptx-list-col';
+
+    const cardEntries: Array<{
+      sizer: HTMLElement;
+      scaler: HTMLElement;
+    }> = [];
+
+    renderedSlides.forEach((slideEl, idx) => {
+      const item = document.createElement('div');
+      item.className = 'fp-pptx-list-item';
+
+      const badge = document.createElement('div');
+      badge.className = 'fp-pptx-list-badge';
+      badge.textContent = `${idx + 1} / ${renderedSlides.length}`;
+
+      const sizer = document.createElement('div');
+      sizer.className = 'fp-pptx-sizer';
+
+      const scaler = document.createElement('div');
+      scaler.className = 'fp-pptx-scaler fp-pptx-slide-surface';
+      scaler.style.width = `${slideW}px`;
+      scaler.style.height = `${slideH}px`;
+      scaler.appendChild(slideEl);
+
+      sizer.appendChild(scaler);
+      item.append(badge, sizer);
+      listCol.appendChild(item);
+      cardEntries.push({ sizer, scaler });
+    });
+
+    scrollArea.appendChild(listCol);
+    container.innerHTML = '';
+    container.appendChild(scrollArea);
+
+    const applyListScale = () => {
+      if (destroyed || viewMode !== 'list') return;
+      const availW = Math.max(260, scrollArea.clientWidth - 40);
+      const effScale = Math.min(1.15, Math.max(0.28, availW / slideW));
+      for (const entry of cardEntries) {
+        entry.scaler.style.transform = `scale(${effScale})`;
+        entry.sizer.style.width = `${Math.ceil(slideW * effScale)}px`;
+        entry.sizer.style.height = `${Math.ceil(slideH * effScale)}px`;
+      }
+    };
+
+    applyListScale();
+    requestAnimationFrame(applyListScale);
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => applyListScale());
+      resizeObserver.observe(scrollArea);
+    }
+  };
+
+  const renderStudioMode = async () => {
+    cleanupViewListeners();
+    viewMode = 'studio';
+    subbar.innerHTML = '';
+
+    const count = renderedSlides.length;
     const hasAnyNotes = (fallbackSlides ?? []).some((s) => s.notes && s.notes.trim().length > 0);
+
+    // --- Subbar (Codex / Keynote clean control bar) ---
+    const toggleFilmBtn = document.createElement('button');
+    toggleFilmBtn.className = 'fp-icon-btn';
+    toggleFilmBtn.title = '显示 / 隐藏左侧幻灯片缩略图';
+    toggleFilmBtn.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.8" y="2.2" width="12.4" height="11.6" rx="2"/><path d="M5.8 2.2v11.6"/></svg>`;
+
+    const seg = buildModeSeg();
+
+    const navGroup = document.createElement('div');
+    navGroup.className = 'fp-pptx-nav-group';
+    const prevBtn = document.createElement('button');
+    prevBtn.className = 'fp-icon-btn';
+    prevBtn.title = '上一页 (← / ↑)';
+    prevBtn.textContent = '‹';
+    const counterSpan = document.createElement('span');
+    counterSpan.className = 'fp-pptx-counter';
+    const nextBtn = document.createElement('button');
+    nextBtn.className = 'fp-icon-btn';
+    nextBtn.title = '下一页 (→ / ↓)';
+    nextBtn.textContent = '›';
+    navGroup.append(prevBtn, counterSpan, nextBtn);
+
+    const askSlideBtn = document.createElement('button');
+    if (options.onAskSlide) {
+      askSlideBtn.className = 'fp-icon-btn fp-pptx-ask-btn';
+      askSlideBtn.title = '在侧边问答中针对当前页提问或提出修改建议';
+      askSlideBtn.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 11.8 11.5 3.3a1.2 1.2 0 0 1 1.7 1.7L4.7 13.5 2.2 14l.8-2.2Z"/></svg><span>问本页</span>`;
+      askSlideBtn.onclick = () => {
+        const slideEl = renderedSlides[currentIndex];
+        const fb = fallbackSlides?.[currentIndex];
+        const { title, text } = getSlideTitleAndText(slideEl, fb, currentIndex + 1);
+        options.onAskSlide?.({
+          slideNumber: currentIndex + 1,
+          slideCount: count,
+          title,
+          text,
+        });
+      };
+    }
+
+    const rightControls = document.createElement('div');
+    rightControls.className = 'fp-pptx-subbar-right';
+
+    const zoomOutBtn = document.createElement('button');
+    zoomOutBtn.className = 'fp-icon-btn';
+    zoomOutBtn.title = '缩小';
+    zoomOutBtn.textContent = '−';
+
+    const zoomSelect = document.createElement('select');
+    zoomSelect.className = 'fp-pptx-zoom-select';
+    zoomSelect.title = '缩放模式';
+    zoomSelect.innerHTML = `
+      <option value="fit-window">适应窗口</option>
+      <option value="fit-width">适应宽度</option>
+      <option value="0.75">75%</option>
+      <option value="1">100%</option>
+      <option value="1.25">125%</option>
+      <option value="1.5">150%</option>
+    `;
+    zoomSelect.value = zoomMode === 'manual' ? String(manualScale) : zoomMode;
+
+    const zoomInBtn = document.createElement('button');
+    zoomInBtn.className = 'fp-icon-btn';
+    zoomInBtn.title = '放大';
+    zoomInBtn.textContent = '+';
+
+    const playBtn = document.createElement('button');
+    playBtn.className = 'fp-icon-btn fp-pptx-play-btn';
+    playBtn.title = '全屏演示当前幻灯片 (F)';
+    playBtn.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4.5 3.2 12.6 8l-8.1 4.8V3.2Z" stroke-linejoin="round"/></svg>`;
+
+    rightControls.append(zoomOutBtn, zoomSelect, zoomInBtn, playBtn);
+
     const notesBtn = document.createElement('button');
     if (hasAnyNotes) {
       notesBtn.className = `fp-icon-btn ${showNotes ? 'active' : ''}`;
-      notesBtn.style.marginLeft = 'auto';
-      notesBtn.textContent = '演讲者备注';
-      subbar.appendChild(notesBtn);
+      notesBtn.textContent = '备注';
+      rightControls.appendChild(notesBtn);
     }
 
-    const scrollArea = document.createElement('div');
-    scrollArea.className = 'fp-scroll-area fp-pptx-canvas-stage';
+    subbar.append(toggleFilmBtn, seg, navGroup);
+    if (options.onAskSlide) subbar.appendChild(askSlideBtn);
+    subbar.appendChild(rightControls);
 
-    const sizer = document.createElement('div');
-    sizer.className = 'fp-pptx-sizer';
+    // --- Studio Dark Matte Workspace ---
+    const studio = document.createElement('div');
+    studio.className = 'fp-pptx-studio';
 
-    const scaler = document.createElement('div');
-    scaler.className = 'fp-pptx-scaler';
+    // Floating Left Thumbnail Filmstrip Card (Codex-style)
+    const filmstrip = document.createElement('aside');
+    filmstrip.className = 'fp-pptx-filmstrip';
 
-    const canvasHost = document.createElement('div');
-    canvasHost.className = 'fp-pptx-host';
+    const filmHead = document.createElement('div');
+    filmHead.className = 'fp-pptx-filmstrip-head';
+    const filmCount = document.createElement('span');
+    filmCount.className = 'fp-pptx-filmstrip-count';
+    filmCount.textContent = `${count} slides`;
+    const filmCollapseBtn = document.createElement('button');
+    filmCollapseBtn.className = 'fp-pptx-filmstrip-toggle';
+    filmCollapseBtn.title = '收起缩略图栏';
+    filmCollapseBtn.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.8" y="2.2" width="12.4" height="11.6" rx="2"/><path d="M5.8 2.2v11.6"/></svg>`;
+    filmHead.append(filmCount, filmCollapseBtn);
 
-    scaler.appendChild(canvasHost);
-    sizer.appendChild(scaler);
-    scrollArea.appendChild(sizer);
+    const thumbList = document.createElement('div');
+    thumbList.className = 'fp-pptx-thumb-list';
 
+    const THUMB_W = 108;
+    const THUMB_H = Math.max(48, Math.round((slideH / slideW) * THUMB_W));
+    const thumbScale = THUMB_W / slideW;
+    const thumbButtons: HTMLButtonElement[] = [];
+
+    renderedSlides.forEach((slideEl, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'fp-pptx-thumb-item';
+      btn.title = `切换到第 ${idx + 1} 页`;
+
+      const num = document.createElement('span');
+      num.className = 'fp-pptx-thumb-num';
+      num.textContent = String(idx + 1);
+
+      const frame = document.createElement('div');
+      frame.className = 'fp-pptx-thumb-frame';
+      frame.style.width = `${THUMB_W}px`;
+      frame.style.height = `${THUMB_H}px`;
+
+      const cloneWrap = document.createElement('div');
+      cloneWrap.className = 'fp-pptx-thumb-scaler';
+      cloneWrap.style.width = `${slideW}px`;
+      cloneWrap.style.height = `${slideH}px`;
+      cloneWrap.style.transform = `scale(${thumbScale})`;
+      const clone = slideEl.cloneNode(true) as HTMLElement;
+      clone.removeAttribute('data-slide');
+      cloneWrap.appendChild(clone);
+      frame.appendChild(cloneWrap);
+
+      btn.append(num, frame);
+      btn.onclick = () => selectSlide(idx);
+      thumbList.appendChild(btn);
+      thumbButtons.push(btn);
+    });
+
+    filmstrip.append(filmHead, thumbList);
+
+    // Floating Re-open Pill when filmstrip is collapsed
+    const reopenPill = document.createElement('button');
+    reopenPill.type = 'button';
+    reopenPill.className = 'fp-pptx-filmstrip-pill';
+    reopenPill.title = '展开左侧缩略图栏';
+    reopenPill.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.8" y="2.2" width="12.4" height="11.6" rx="2"/><path d="M5.8 2.2v11.6"/></svg><span>${count} slides</span>`;
+
+    // Main Centered Slide Viewport
+    const stageViewport = document.createElement('div');
+    stageViewport.className = 'fp-pptx-stage-viewport';
+
+    const stageInner = document.createElement('div');
+    stageInner.className = 'fp-pptx-stage-inner';
+
+    const activeSizer = document.createElement('div');
+    activeSizer.className = 'fp-pptx-active-sizer';
+
+    const activeCard = document.createElement('div');
+    activeCard.className = 'fp-pptx-active-card fp-pptx-slide-surface';
+    activeCard.style.width = `${slideW}px`;
+    activeCard.style.height = `${slideH}px`;
+
+    activeSizer.appendChild(activeCard);
+    stageInner.appendChild(activeSizer);
+    stageViewport.appendChild(stageInner);
+
+    // Speaker Notes Drawer (synced to active slide)
     const notesDrawer = document.createElement('div');
     notesDrawer.className = 'fp-pptx-notes-drawer';
     notesDrawer.style.display = showNotes && hasAnyNotes ? 'block' : 'none';
-    if (hasAnyNotes && fallbackSlides) {
-      notesDrawer.innerHTML = fallbackSlides
-        .filter((s) => s.notes.trim())
-        .map(
-          (s) =>
-            `<div class="fp-pptx-note-item"><strong>第 ${s.index} 页 · ${escapeHtml(s.title)}</strong><div>${escapeHtml(s.notes)}</div></div>`,
-        )
-        .join('');
-    }
+
+    studio.append(filmstrip, reopenPill, stageViewport);
+    container.innerHTML = '';
+    container.append(studio, notesDrawer);
+
+    const computeEffectiveScale = (availW: number, availH: number): number => {
+      if (zoomMode === 'fit-window') {
+        return Math.min(1.6, Math.max(0.22, Math.min(availW / slideW, availH / slideH)));
+      }
+      if (zoomMode === 'fit-width') {
+        return Math.min(1.8, Math.max(0.25, availW / slideW));
+      }
+      return manualScale;
+    };
+
+    const applyStageLayout = () => {
+      if (destroyed || viewMode !== 'studio') return;
+      const totalW = studio.clientWidth || 720;
+      const totalH = studio.clientHeight || 520;
+
+      // Auto-collapse filmstrip only on ultra-narrow panes unless user explicitly toggled it
+      if (!filmstripUserToggled) {
+        filmstripOpen = totalW >= 500 && count > 1;
+      }
+
+      const dockFilmstrip = filmstripOpen && totalW >= 560;
+      filmstrip.classList.toggle('collapsed', !filmstripOpen);
+      reopenPill.classList.toggle('visible', !filmstripOpen);
+      toggleFilmBtn.classList.toggle('active', filmstripOpen);
+
+      const leftGutter = dockFilmstrip ? 176 : 20;
+      const rightGutter = 24;
+      const topGutter = 20;
+      const bottomGutter = 20;
+
+      stageViewport.style.paddingLeft = `${leftGutter}px`;
+      stageViewport.style.paddingRight = `${rightGutter}px`;
+      stageViewport.style.paddingTop = `${topGutter}px`;
+      stageViewport.style.paddingBottom = `${bottomGutter}px`;
+
+      const availW = Math.max(180, totalW - leftGutter - rightGutter);
+      const availH = Math.max(140, totalH - topGutter - bottomGutter);
+      const effScale = computeEffectiveScale(availW, availH);
+
+      const scaledW = Math.ceil(slideW * effScale);
+      const scaledH = Math.ceil(slideH * effScale);
+
+      activeCard.style.transform = `scale(${effScale})`;
+      activeSizer.style.width = `${scaledW}px`;
+      activeSizer.style.height = `${scaledH}px`;
+      stageViewport.classList.toggle('scrollable', scaledW > availW + 4 || scaledH > availH + 4);
+
+      // Update dynamic option text if manual scale isn't a preset
+      if (zoomMode === 'fit-window') {
+        zoomSelect.value = 'fit-window';
+      } else if (zoomMode === 'fit-width') {
+        zoomSelect.value = 'fit-width';
+      } else {
+        const preset = String(manualScale);
+        const hasPreset = Array.from(zoomSelect.options).some((o) => o.value === preset);
+        let customOpt = zoomSelect.querySelector<HTMLOptionElement>('option[data-custom="1"]');
+        if (hasPreset) {
+          customOpt?.remove();
+          zoomSelect.value = preset;
+        } else {
+          if (!customOpt) {
+            customOpt = document.createElement('option');
+            customOpt.dataset.custom = '1';
+            zoomSelect.appendChild(customOpt);
+          }
+          customOpt.value = preset;
+          customOpt.textContent = `${Math.round(manualScale * 100)}%`;
+          zoomSelect.value = preset;
+        }
+      }
+    };
+
+    const syncNotesDrawer = () => {
+      if (!hasAnyNotes) return;
+      const fb = fallbackSlides?.[currentIndex];
+      const txt = fb?.notes?.trim() || '';
+      notesDrawer.innerHTML = txt
+        ? `<div class="fp-pptx-note-item"><strong>第 ${currentIndex + 1} 页备注 · ${escapeHtml(fb?.title || '')}</strong><div>${escapeHtml(txt)}</div></div>`
+        : `<div class="fp-pptx-note-item" style="color:var(--fp-text-muted)">第 ${currentIndex + 1} 页暂无演讲者备注</div>`;
+    };
+
+    const selectSlide = (nextIdx: number) => {
+      if (destroyed || count === 0) return;
+      currentIndex = Math.max(0, Math.min(count - 1, nextIdx));
+      const slideEl = renderedSlides[currentIndex];
+      activeCard.innerHTML = '';
+      activeCard.dataset.slide = String(currentIndex + 1);
+      activeCard.appendChild(slideEl);
+
+      counterSpan.textContent = `${currentIndex + 1} / ${count}`;
+      prevBtn.disabled = currentIndex === 0;
+      nextBtn.disabled = currentIndex === count - 1;
+
+      thumbButtons.forEach((b, i) => b.classList.toggle('active', i === currentIndex));
+      thumbButtons[currentIndex]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      syncNotesDrawer();
+
+      // If fullscreen presentation overlay is open, sync its slide too
+      if (isFullscreen && fullscreenOverlay) {
+        updateFullscreenSlide();
+      }
+    };
+
+    // --- Fullscreen Slideshow Mode ---
+    let fsSlideCard: HTMLElement | null = null;
+    let fsSizer: HTMLElement | null = null;
+    let fsCounter: HTMLElement | null = null;
+
+    const layoutFullscreenSlide = () => {
+      if (!fsSlideCard || !fsSizer) return;
+      const vw = Math.max(320, window.innerWidth - 48);
+      const vh = Math.max(240, window.innerHeight - 80);
+      const s = Math.min(vw / slideW, vh / slideH);
+      fsSlideCard.style.transform = `scale(${s})`;
+      fsSizer.style.width = `${Math.ceil(slideW * s)}px`;
+      fsSizer.style.height = `${Math.ceil(slideH * s)}px`;
+    };
+
+    const updateFullscreenSlide = () => {
+      if (!fsSlideCard || !fsCounter) return;
+      fsSlideCard.innerHTML = '';
+      const clone = renderedSlides[currentIndex].cloneNode(true) as HTMLElement;
+      fsSlideCard.appendChild(clone);
+      fsCounter.textContent = `${currentIndex + 1} / ${count}`;
+      layoutFullscreenSlide();
+    };
+
+    const closeFullscreen = () => {
+      isFullscreen = false;
+      window.removeEventListener('resize', layoutFullscreenSlide);
+      if (fullscreenOverlay) {
+        fullscreenOverlay.remove();
+        fullscreenOverlay = null;
+      }
+      fsSlideCard = null;
+      fsSizer = null;
+      fsCounter = null;
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+    };
+
+    const openFullscreen = () => {
+      if (isFullscreen) return;
+      isFullscreen = true;
+      const overlay = document.createElement('div');
+      overlay.className = 'fp-pptx-fs-overlay';
+
+      fsSizer = document.createElement('div');
+      fsSizer.className = 'fp-pptx-active-sizer';
+
+      fsSlideCard = document.createElement('div');
+      fsSlideCard.className = 'fp-pptx-active-card fp-pptx-slide-surface';
+      fsSlideCard.style.width = `${slideW}px`;
+      fsSlideCard.style.height = `${slideH}px`;
+      fsSizer.appendChild(fsSlideCard);
+
+      const hud = document.createElement('div');
+      hud.className = 'fp-pptx-fs-hud';
+      const fsPrev = document.createElement('button');
+      fsPrev.className = 'fp-pptx-fs-btn';
+      fsPrev.textContent = '◀ 上一页';
+      fsPrev.onclick = () => selectSlide(currentIndex - 1);
+
+      fsCounter = document.createElement('span');
+      fsCounter.className = 'fp-pptx-fs-counter';
+
+      const fsNext = document.createElement('button');
+      fsNext.className = 'fp-pptx-fs-btn';
+      fsNext.textContent = '下一页 ▶';
+      fsNext.onclick = () => selectSlide(currentIndex + 1);
+
+      const fsExit = document.createElement('button');
+      fsExit.className = 'fp-pptx-fs-btn';
+      fsExit.textContent = '退出演示 (Esc)';
+      fsExit.onclick = closeFullscreen;
+
+      hud.append(fsPrev, fsCounter, fsNext, fsExit);
+      overlay.append(fsSizer, hud);
+      document.body.appendChild(overlay);
+      fullscreenOverlay = overlay;
+
+      updateFullscreenSlide();
+      window.addEventListener('resize', layoutFullscreenSlide);
+      try {
+        void overlay.requestFullscreen?.().catch(() => {});
+      } catch {
+        // fallback fixed overlay works even if iframe disallows Fullscreen API
+      }
+    };
+
+    // --- Event Wiring ---
+    const toggleFilmstrip = () => {
+      filmstripUserToggled = true;
+      filmstripOpen = !filmstripOpen;
+      applyStageLayout();
+    };
+    toggleFilmBtn.onclick = toggleFilmstrip;
+    filmCollapseBtn.onclick = toggleFilmstrip;
+    reopenPill.onclick = toggleFilmstrip;
+
+    prevBtn.onclick = () => selectSlide(currentIndex - 1);
+    nextBtn.onclick = () => selectSlide(currentIndex + 1);
+    playBtn.onclick = () => openFullscreen();
 
     notesBtn.onclick = () => {
       showNotes = !showNotes;
       notesBtn.classList.toggle('active', showNotes);
       notesDrawer.style.display = showNotes ? 'block' : 'none';
+      applyStageLayout();
     };
 
-    container.innerHTML = '';
-    container.append(scrollArea, notesDrawer);
-
-    const baseWidth = 960;
-    const baseHeight = 540;
-
-    try {
-      previewer = initPptxPreview(canvasHost, {
-        width: baseWidth,
-        height: baseHeight,
-        mode,
-      });
-
-      await previewer.preview(pptxBytes.slice().buffer);
-      if (destroyed || viewMode !== mode) return;
-
-      const count = previewer.slideCount || 0;
-      const hasRenderedContent = canvasHost.innerText.trim().length > 0 || canvasHost.querySelector('svg, img, canvas, div');
-
-      if (count === 0 || !hasRenderedContent) {
-        const slides = await ensureFallbackSlides();
-        if (slides.length > 0) {
-          await renderOutlineMode('该 PPTX 缺少主题母版定义，已自动切换至结构大纲视图');
-          return;
-        }
-      }
-
-      slideInfo.textContent = count > 0 ? `共 ${count} 页幻灯片` : 'PPTX 预览';
-
-      if (mode === 'slide' && options.initialSlide && options.initialSlide > 1 && options.initialSlide <= count) {
-        try {
-          previewer.renderSingleSlide(options.initialSlide - 1);
-        } catch {
-          // ignore
-        }
-      }
-
-      const applyScale = () => {
-        if (destroyed || viewMode !== mode) return;
-        const availW = Math.max(260, scrollArea.clientWidth - 28);
-        const natW = Math.max(canvasHost.scrollWidth, baseWidth);
-        const effScale = Math.min(1.25, Math.max(0.32, availW / natW));
-        scaler.style.width = `${natW}px`;
-        scaler.style.transform = `scale(${effScale})`;
-        const natH = Math.max(canvasHost.scrollHeight, canvasHost.offsetHeight, baseHeight);
-        sizer.style.width = `${Math.ceil(natW * effScale)}px`;
-        sizer.style.height = `${Math.ceil(natH * effScale)}px`;
-      };
-
-      applyScale();
-      requestAnimationFrame(() => applyScale());
-      window.setTimeout(() => applyScale(), 240);
-
-      if (typeof ResizeObserver !== 'undefined') {
-        resizeObserver = new ResizeObserver(() => applyScale());
-        resizeObserver.observe(scrollArea);
-        resizeObserver.observe(canvasHost);
-      }
-    } catch (err) {
-      if (destroyed) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      const slides = await ensureFallbackSlides();
-      if (slides.length > 0) {
-        await renderOutlineMode(`幻灯片图形渲染降级至结构视图（${msg}）`);
+    zoomSelect.onchange = () => {
+      const val = zoomSelect.value;
+      if (val === 'fit-window' || val === 'fit-width') {
+        zoomMode = val;
       } else {
-        container.innerHTML = `<div class="fp-center-state" style="color:var(--fp-danger)"><div>PPTX 渲染失败</div><div style="font-size:12px">${escapeHtml(msg)}</div></div>`;
+        const parsed = parseFloat(val);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          zoomMode = 'manual';
+          manualScale = parsed;
+        }
       }
+      applyStageLayout();
+    };
+
+    const stepZoom = (delta: number) => {
+      const curScale =
+        zoomMode === 'manual'
+          ? manualScale
+          : computeEffectiveScale(
+              Math.max(180, studio.clientWidth - (filmstripOpen ? 206 : 48)),
+              Math.max(140, studio.clientHeight - 40),
+            );
+      zoomMode = 'manual';
+      manualScale = Math.min(2.0, Math.max(0.3, Math.round((curScale + delta) * 100) / 100));
+      applyStageLayout();
+    };
+    zoomOutBtn.onclick = () => stepZoom(-0.12);
+    zoomInBtn.onclick = () => stepZoom(0.12);
+
+    keyHandler = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'Escape' && isFullscreen) {
+        e.preventDefault();
+        closeFullscreen();
+        return;
+      }
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown' || e.key === 'PageDown' || (isFullscreen && e.key === ' ')) {
+        e.preventDefault();
+        selectSlide(currentIndex + 1);
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp' || e.key === 'PageUp') {
+        e.preventDefault();
+        selectSlide(currentIndex - 1);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        selectSlide(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        selectSlide(count - 1);
+      } else if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (isFullscreen) closeFullscreen();
+        else openFullscreen();
+      }
+    };
+    window.addEventListener('keydown', keyHandler);
+
+    selectSlide(currentIndex);
+    applyStageLayout();
+    requestAnimationFrame(applyStageLayout);
+    window.setTimeout(applyStageLayout, 200);
+
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => applyStageLayout());
+      resizeObserver.observe(studio);
     }
   };
 
-  await renderCanvasMode('list');
+  // --- Initial Render ---
+  subbar.innerHTML = '';
+  container.innerHTML = `<div class="fp-center-state"><div>正在高保真解析幻灯片 (${escapeHtml(options.fileName)})...</div></div>`;
+
+  try {
+    const ok = await ensureSlidesRendered();
+    if (destroyed) return { destroy: destroyAll };
+
+    if (!ok) {
+      const slides = await ensureFallbackSlides();
+      if (slides.length > 0) {
+        await renderOutlineMode('该 PPTX 缺少主题母版定义，已自动切换至结构大纲视图');
+      } else {
+        container.innerHTML = `<div class="fp-center-state"><div>未检测到可显示的幻灯片内容</div></div>`;
+      }
+    } else {
+      await renderStudioMode();
+    }
+  } catch (err) {
+    if (destroyed) return { destroy: destroyAll };
+    const msg = err instanceof Error ? err.message : String(err);
+    const slides = await ensureFallbackSlides();
+    if (slides.length > 0) {
+      await renderOutlineMode(`幻灯片图形渲染降级至结构视图（${msg}）`);
+    } else {
+      container.innerHTML = `<div class="fp-center-state" style="color:var(--fp-danger)"><div>PPTX 渲染失败</div><div style="font-size:12px">${escapeHtml(msg)}</div></div>`;
+    }
+  }
 
   return {
     destroy: () => {
       destroyed = true;
-      cleanupCurrent();
+      destroyAll();
     },
   };
 }
