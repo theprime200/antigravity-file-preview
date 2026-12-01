@@ -154,7 +154,11 @@ export async function mountDocxPreview(
         ignoreFonts: false,
         breakPages: true,
         ignoreLastRenderedPageBreak: true,
-        experimental: true,
+        // Disable docx-preview's experimental 500ms setTimeout word-spacing tab calculator:
+        // it measures getBoundingClientRect() AFTER CSS transform:scale(...) is applied,
+        // inflating tab widths by (1 - scale) and causing TOC lines to wrap & justify-explode!
+        // Instead, we upgrade tab-stop paragraphs deterministically into scale-proof CSS Flexbox rows below.
+        experimental: false,
         trimXmlDeclaration: true,
         useBase64URL: true,
         renderHeaders: true,
@@ -165,6 +169,91 @@ export async function mountDocxPreview(
       });
 
       if (destroyed || mode !== 'native') return;
+
+      // Upgrade Word TOC & single-tab right-aligned lines (page numbers, headers/footers) into
+      // scale-independent Flexbox rows so they NEVER wrap or stretch under inherited `text-align: justify`.
+      const enhanceWordTabStops = (root: HTMLElement) => {
+        const paragraphs = root.querySelectorAll<HTMLParagraphElement>('p');
+        for (const p of paragraphs) {
+          const tabSpans = Array.from(p.querySelectorAll<HTMLSpanElement>('span')).filter(
+            (sp) => sp.children.length === 0 && sp.textContent === '\u2003',
+          );
+          if (tabSpans.length === 0) continue;
+
+          const isToc =
+            /toc|目录/i.test(p.className) ||
+            Boolean(p.querySelector('a[href^="#_Toc"], a[href^="#_toc"]'));
+
+          // Prevent inherited `Normal` (`text-align: justify`) from exploding character spacing
+          // on any paragraph containing Word tab stops.
+          if (isToc || getComputedStyle(p).textAlign === 'justify') {
+            p.style.textAlign = 'left';
+          }
+
+          if (tabSpans.length !== 1) continue;
+          const tabSpan = tabSpans[0];
+
+          // Choose the immediate flex row host: either a wrapping TOC `<a>` or `<p>` itself.
+          const anchor = tabSpan.closest('a');
+          let rowHost: HTMLElement = p;
+          if (anchor && anchor.parentElement === p) {
+            const outsideText = Array.from(p.childNodes)
+              .filter((n) => n !== anchor)
+              .map((n) => n.textContent || '')
+              .join('')
+              .trim();
+            if (!outsideText) {
+              rowHost = anchor;
+            }
+          }
+
+          // Locate direct child of rowHost containing tabSpan
+          let tabChild: Node | null = tabSpan;
+          while (tabChild && tabChild.parentNode !== rowHost) {
+            tabChild = tabChild.parentNode;
+          }
+          if (!tabChild || tabChild.parentNode !== rowHost) continue;
+
+          const allChildren = Array.from(rowHost.childNodes);
+          const tabIdx = allChildren.indexOf(tabChild as ChildNode);
+          if (tabIdx < 0) continue;
+
+          const beforeNodes = allChildren.slice(0, tabIdx);
+          const afterNodes = allChildren.slice(tabIdx + 1);
+          const leftText = beforeNodes.map((n) => n.textContent || '').join('').trim();
+          const rightText = afterNodes.map((n) => n.textContent || '').join('').trim();
+
+          const looksLikeRightTab =
+            isToc || (leftText.length > 0 && rightText.length > 0 && rightText.length <= 28);
+          if (!looksLikeRightTab) continue;
+
+          const useDots =
+            isToc || /^[\dIVXivx]+(\s*[-–—/]\s*[\dIVXivx]+)?$/.test(rightText);
+
+          if (isToc) {
+            p.style.textIndent = '0';
+          }
+          rowHost.classList.add('fp-docx-tab-row');
+
+          const leftWrap = document.createElement('span');
+          leftWrap.className = 'fp-docx-tab-left';
+          for (const n of beforeNodes) leftWrap.appendChild(n);
+
+          const leader = document.createElement('span');
+          leader.className = useDots
+            ? 'fp-docx-tab-leader fp-docx-tab-leader-dot'
+            : 'fp-docx-tab-leader';
+          leader.setAttribute('aria-hidden', 'true');
+
+          const rightWrap = document.createElement('span');
+          rightWrap.className = 'fp-docx-tab-right';
+          for (const n of afterNodes) rightWrap.appendChild(n);
+
+          rowHost.innerHTML = '';
+          rowHost.append(leftWrap, leader, rightWrap);
+        }
+      };
+      enhanceWordTabStops(bodyHost);
 
       // Fix docx-preview upstream limitation for full-page `behindDoc="1"` + `<wp:wrapNone/>` cover/background images:
       // 1) docx-preview wraps `wrapNone` images in `<div style="width:0px;height:0px;position:relative">`, so any
@@ -205,7 +294,7 @@ export async function mountDocxPreview(
       infoLabel.textContent =
         pages.length > 0 ? `Word 排版 · 共 ${pages.length} 节` : 'Word 原始排版';
 
-      // Intercept external http(s) links inside the Word document
+      // Intercept external http(s) links AND internal TOC #bookmark jumps inside the Word document
       bodyHost.addEventListener('click', (e) => {
         const a = (e.target as HTMLElement).closest('a');
         if (!a) return;
@@ -213,6 +302,19 @@ export async function mountDocxPreview(
         if (/^https?:\/\//i.test(href)) {
           e.preventDefault();
           options.onOpenLink?.(href);
+        } else if (href.startsWith('#') && href.length > 1) {
+          e.preventDefault();
+          const targetId = decodeURIComponent(href.slice(1));
+          const escaped =
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(targetId)
+              : targetId.replace(/["\\]/g, '\\$&');
+          const target =
+            bodyHost.querySelector<HTMLElement>(`[id="${escaped}"], [name="${escaped}"]`) ||
+            document.getElementById(targetId);
+          if (target) {
+            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
         }
       });
 

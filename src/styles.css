@@ -280,11 +280,18 @@ html, body {
   align-items: center;
   padding: 0 8px;
   gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.fp-toolbar::-webkit-scrollbar {
+  display: none;
 }
 
 .fp-path-form {
-  flex: 1;
-  min-width: 80px;
+  flex: 1 1 60px;
+  min-width: 56px;
+  overflow: hidden;
   display: flex;
   align-items: center;
   background: var(--fp-surface);
@@ -1183,6 +1190,48 @@ html, body {
 /* Do NOT clamp wrapNone (width:0px) floating Word drawings to 100% of their 0px wrapper! */
 .fp-docx-host section.fp-docx img {
   max-width: none;
+}
+/* Scale-proof Word TOC & right-aligned tab-stop Flexbox rows (prevents justify explosion at fit-width zoom) */
+.fp-docx-host .fp-docx-tab-row {
+  display: flex !important;
+  align-items: flex-end;
+  width: 100%;
+  gap: 4px;
+  text-align: left !important;
+  text-indent: 0 !important;
+  text-decoration: none;
+}
+.fp-docx-host a.fp-docx-tab-row {
+  cursor: pointer;
+  border-radius: 3px;
+  transition: background 0.12s ease;
+}
+.fp-docx-host a.fp-docx-tab-row:hover {
+  background: rgba(37, 99, 235, 0.08);
+}
+.fp-docx-host .fp-docx-tab-left {
+  flex: 0 1 auto;
+  min-width: 0;
+  text-align: left !important;
+  white-space: normal;
+  word-break: break-word;
+}
+.fp-docx-host .fp-docx-tab-leader {
+  flex: 1 1 16px;
+  min-width: 14px;
+  min-height: 0 !important;
+  height: 0;
+  margin: 0 3px 0.32em;
+  pointer-events: none;
+}
+.fp-docx-host .fp-docx-tab-leader-dot {
+  border-bottom: 1.2px dotted rgba(17, 24, 39, 0.52);
+}
+.fp-docx-host .fp-docx-tab-right {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ---------- PowerPoint (.pptx) Visual Canvas Stage (pptx-preview) ---------- */

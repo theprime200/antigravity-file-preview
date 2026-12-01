@@ -1,6 +1,6 @@
 {
   "name": "antigravity-file-preview",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "license": "MIT",
   "type": "module",
   "description": "Antigravity side-pane multi-format file preview & ephemeral side Q&A plugin (UI Sidecar + MCP App)",
