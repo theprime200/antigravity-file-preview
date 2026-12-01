@@ -228,7 +228,10 @@ function parseTranscriptFile(transcriptPath: string, conversationId: string): Ge
     });
   };
 
-  const FILE_URI_RE = /file:\/\/\/[^\s)"'<>`]+/g;
+  // Support balanced parentheses inside filenames like `报告(含全图解).docx` or `v2(final).pdf`
+  const FILE_URI_RE = /file:\/\/\/(?:[^\s()"'<>`]|\([^\s()"'<>`]*\))+/g;
+  const MD_FILE_URI_RE = /\]\((file:\/\/\/(?:[^()\r\n]|\([^()\r\n]*\))+)\)/g;
+  const MD_ANGLE_FILE_URI_RE = /\]\(<(file:\/\/\/[^>\r\n]+)>\)/g;
   const WRITE_TOOLS = new Set([
     'write_file',
     'edit_file',
@@ -296,11 +299,15 @@ function parseTranscriptFile(transcriptPath: string, conversationId: string): Ge
     // 2. Extract file:/// links delivered in the assistant's markdown responses to the user
     const content = typeof entry.content === 'string' ? entry.content : '';
     if (content && content.includes('file:///')) {
-      // First match markdown links [text](file:///...) which may contain spaces
-      for (const match of content.matchAll(/\]\((file:\/\/\/[^)\r\n]+)\)/g)) {
+      // Match angle-bracket markdown links [text](<file:///...>)
+      for (const match of content.matchAll(MD_ANGLE_FILE_URI_RE)) {
         recordCandidate(match[1].trim(), 'presented', 'chat_link', ts);
       }
-      // Also match bare file:/// URIs
+      // Match markdown links [text](file:///...) supporting spaces & balanced parentheses like `(含全图解).docx`
+      for (const match of content.matchAll(MD_FILE_URI_RE)) {
+        recordCandidate(match[1].trim(), 'presented', 'chat_link', ts);
+      }
+      // Also match bare file:/// URIs (also supporting balanced parentheses)
       for (const match of content.matchAll(FILE_URI_RE)) {
         const uri = match[0].replace(/[.,;!?。，；！？、]+$/, '');
         recordCandidate(uri, 'presented', 'chat_link', ts);

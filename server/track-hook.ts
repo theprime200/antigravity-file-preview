@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { extname, join, resolve } from 'node:path';
 import { ConversationStore } from './session-store.js';
+import { resolveAppDataRoot } from './transcript-scanner.js';
 
 const IGNORE_DIRS = new Set([
   'node_modules', '.git', '.hg', '.svn', '.venv', 'venv', '__pycache__',
@@ -32,10 +32,10 @@ function scanRecentFiles(
   const found: Array<{ path: string; mtimeMs: number }> = [];
   const seen = new Set<string>();
   let visited = 0;
-  const MAX_VISITED = 600;
+  const MAX_VISITED = 1500;
 
   function walk(dir: string, depth: number) {
-    if (depth > 3 || visited >= MAX_VISITED) return;
+    if (depth > 5 || visited >= MAX_VISITED) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -113,7 +113,7 @@ async function main() {
     const dataDir =
       process.env.PLUGIN_DATA ||
       process.env.FILE_PREVIEW_DATA_DIR ||
-      join(homedir(), '.gemini', 'data', 'file-preview');
+      join(resolveAppDataRoot(), 'plugin_data', 'file-preview');
 
     const store = new ConversationStore(dataDir);
     const toolName = String(payload?.toolCall?.name ?? '').toLowerCase();
@@ -144,7 +144,7 @@ async function main() {
           if (typeof wp === 'string') candidateRoots.push(wp);
         }
       }
-      const recent = scanRecentFiles(candidateRoots, Date.now() - 3500, conversationId, store);
+      const recent = scanRecentFiles(candidateRoots, Date.now() - 15_000, conversationId, store);
       if (recent.length > 0) {
         store.recordFiles(conversationId, recent, { action: 'created', toolName: 'run_command' });
       }
