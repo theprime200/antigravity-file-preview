@@ -392,26 +392,104 @@ export function createSideQaPanel(options: SideQaPanelOptions): SideQaPanelContr
           };
           foot.appendChild(copyBtn);
 
-          if (bridge.canUpdateModelContext()) {
-            const citeBtn = document.createElement('button');
-            citeBtn.type = 'button';
-            citeBtn.className = 'fp-qa-mini-btn';
-            citeBtn.title = '可选：将此条结论附到左侧主对话的下一条待发消息中';
-            citeBtn.textContent = '📌 同步到主对话批注';
-            citeBtn.onclick = async () => {
-              const tab = getActiveTab();
-              await bridge.addArtifactComment({
-                uri: tab?.payload.fileUrl || tab?.path,
-                pageTitle: tab ? `${tab.name}（侧边问答结论）` : '侧边问答结论',
-                selection: msg.text.slice(0, 1800),
-                comment: '请参考这条侧边问答的分析结论继续处理。',
-              });
-              onToast('已作为待发批注附到主对话输入框');
+          const buildCitedText = (instruction?: string) => {
+            const tab = getActiveTab();
+            const header = tab
+              ? `【来自侧边预览问答 · ${tab.name}】`
+              : '【来自侧边预览问答】';
+            const excerpt = msg.text.trim().slice(0, 2200);
+            const quoted = excerpt
+              .split('\n')
+              .map((l) => `> ${l}`)
+              .join('\n');
+            const tail = instruction?.trim() ? `\n\n${instruction.trim()}` : '';
+            return `${header}\n${quoted}${tail}`;
+          };
+
+          const copyQuoteBtn = document.createElement('button');
+          copyQuoteBtn.type = 'button';
+          copyQuoteBtn.className = 'fp-qa-mini-btn';
+          copyQuoteBtn.title = '复制带文件来源的引用块，可在左侧主对话输入框按 Ctrl+V 粘贴后自行编辑';
+          copyQuoteBtn.textContent = '📋 复制引用';
+          copyQuoteBtn.onclick = async () => {
+            await copyToClipboard(buildCitedText());
+            onToast('已复制引用块，在左侧主对话按 Ctrl+V 即可粘贴');
+          };
+          foot.appendChild(copyQuoteBtn);
+
+          let sendRow: HTMLElement | null = null;
+          if (bridge.canSendMessage()) {
+            const sendMainBtn = document.createElement('button');
+            sendMainBtn.type = 'button';
+            sendMainBtn.className = 'fp-qa-mini-btn';
+            sendMainBtn.title = '直接将这条侧边问答结论与你的后续要求发送到左侧主对话继续处理';
+            sendMainBtn.textContent = '📨 发到主对话';
+            sendMainBtn.onclick = () => {
+              if (!sendRow) return;
+              const willShow = sendRow.style.display === 'none';
+              sendRow.style.display = willShow ? 'flex' : 'none';
+              if (willShow) {
+                const inp = sendRow.querySelector<HTMLInputElement>('input');
+                inp?.focus();
+                inp?.select();
+              }
             };
-            foot.appendChild(citeBtn);
+            foot.appendChild(sendMainBtn);
+
+            sendRow = document.createElement('div');
+            sendRow.className = 'fp-qa-send-main-row';
+            sendRow.style.display = 'none';
+            const noteInput = document.createElement('input');
+            noteInput.type = 'text';
+            noteInput.className = 'fp-qa-send-main-input';
+            noteInput.value = '请参考这条侧边问答的分析结论继续处理。';
+            noteInput.placeholder = '输入给左侧主对话的后续指令…';
+
+            const confirmBtn = document.createElement('button');
+            confirmBtn.type = 'button';
+            confirmBtn.className = 'fp-qa-mini-btn primary';
+            confirmBtn.textContent = '确认发送';
+
+            const cancelBtn = document.createElement('button');
+            cancelBtn.type = 'button';
+            cancelBtn.className = 'fp-qa-mini-btn';
+            cancelBtn.textContent = '取消';
+            cancelBtn.onclick = () => {
+              if (sendRow) sendRow.style.display = 'none';
+            };
+
+            const doSendMain = async () => {
+              if (confirmBtn.disabled) return;
+              confirmBtn.disabled = true;
+              confirmBtn.textContent = '发送中…';
+              try {
+                await bridge.sendMessage(buildCitedText(noteInput.value));
+                if (sendRow) sendRow.style.display = 'none';
+                onToast('已直接发送到左侧主对话');
+              } catch (err) {
+                onToast(`发送到主对话失败：${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                confirmBtn.disabled = false;
+                confirmBtn.textContent = '确认发送';
+              }
+            };
+
+            confirmBtn.onclick = () => void doSendMain();
+            noteInput.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter' && !e.isComposing) {
+                e.preventDefault();
+                void doSendMain();
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                if (sendRow) sendRow.style.display = 'none';
+              }
+            });
+
+            sendRow.append(noteInput, confirmBtn, cancelBtn);
           }
 
           wrap.appendChild(foot);
+          if (sendRow) wrap.appendChild(sendRow);
         }
       }
 

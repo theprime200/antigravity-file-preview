@@ -192,6 +192,8 @@ function execAgentApi(args: string[], projectId?: string): Record<string, unknow
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (projectId && projectId.trim()) {
     env.ANTIGRAVITY_PROJECT_ID = projectId.trim();
+  } else {
+    delete env.ANTIGRAVITY_PROJECT_ID;
   }
   const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
   const file = exe || 'agentapi';
@@ -205,8 +207,35 @@ function execAgentApi(args: string[], projectId?: string): Record<string, unknow
   return out.trim() ? (JSON.parse(out) as Record<string, unknown>) : {};
 }
 
-function resolveProjectIdForConversation(convId: string, providedProjectId?: string): string | undefined {
+async function resolveProjectIdForConversation(
+  convId: string,
+  providedProjectId?: string,
+): Promise<string | undefined> {
   if (providedProjectId && providedProjectId.trim()) return providedProjectId.trim();
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
+  if (addr && csrf) {
+    try {
+      const res = await fetch(`http://${addr}/product.v1.ConversationService/GetConversation`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrf,
+        },
+        body: JSON.stringify({ conversationId: convId }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as any;
+        const pid = json?.conversation?.metadata?.projectId;
+        // Note: if GetConversation succeeded and pid is empty, the conversation is global (outside any project)
+        return typeof pid === 'string' && pid.trim() ? pid.trim() : undefined;
+      }
+    } catch {
+      // fall back to agentapi below
+    }
+  }
   try {
     const data = execAgentApi(['get-conversation-metadata', convId]) as any;
     const metaEvent = data?.response?.conversationMetadata || data?.response?.conversation_metadata;
@@ -553,13 +582,16 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
       return sendJson(res, 400, { error: '缺少对话 ID 或提问内容' });
     }
     try {
-      const projectId = resolveProjectIdForConversation(targetConv, body.projectId);
+      const projectId = await resolveProjectIdForConversation(targetConv, body.projectId);
       const args = ['send-message'];
       if (typeof body.title === 'string' && body.title.trim()) {
         args.push('--title', body.title.trim());
       }
       args.push(targetConv, message);
       const result = execAgentApi(args, projectId);
+      if (result && typeof (result as any).error === 'string' && (result as any).error.trim()) {
+        return sendJson(res, 500, { error: String((result as any).error) });
+      }
       return sendJson(res, 200, result);
     } catch (err) {
       return sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
