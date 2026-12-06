@@ -83,6 +83,10 @@ export class McpAppBridge {
     return parseNormalizedSearchParams().get('standalone') === '1';
   }
 
+  getStandaloneWindowId(): string {
+    return parseNormalizedSearchParams().get('windowId')?.trim() || '';
+  }
+
   canPopOut(): boolean {
     return this.connected && this.mode === 'sidecar' && !this.isStandaloneWindow();
   }
@@ -639,17 +643,65 @@ export class McpAppBridge {
     theme?: 'dark' | 'light';
     width?: number;
     height?: number;
-  }): Promise<{ ok: boolean; method?: string }> {
+  }): Promise<{ ok: boolean; method?: string; windowId?: string }> {
     if (!this.canPopOut()) {
       throw new Error('当前视图不支持打开独立窗口');
     }
-    return this.postSidecarJson<{ ok: boolean; method?: string }>('/api/popout', {
+    return this.postSidecarJson<{ ok: boolean; method?: string; windowId?: string }>('/api/popout', {
       filePath: opts?.filePath,
       page: opts?.page,
       theme: opts?.theme ?? this.getCurrentTheme(),
       width: opts?.width ?? 1280,
       height: opts?.height ?? 860,
     });
+  }
+
+  async notifyWindowState(
+    payload: {
+      action: 'heartbeat' | 'closed' | 'recall';
+      filePath?: string;
+      page?: number;
+      windowId?: string;
+    },
+    keepalive = false,
+  ): Promise<{ ok?: boolean; active?: boolean; recallWindow?: boolean; filePath?: string; page?: number } | null> {
+    if (!this.connected || this.mode !== 'sidecar') return null;
+    const convId = this.getConversationId();
+    if (!convId) return null;
+    const tok = this.getSidecarToken();
+    const q = new URLSearchParams();
+    q.set('conversationId', convId);
+    if (tok) q.set('token', tok);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (tok) headers['X-Sidecar-Token'] = tok;
+    const body = JSON.stringify({
+      conversationId: convId,
+      windowId: payload.windowId ?? this.getStandaloneWindowId(),
+      ...payload,
+    });
+
+    if (keepalive) {
+      try {
+        void fetch(`/api/window-state?${q.toString()}`, {
+          method: 'POST',
+          headers,
+          body,
+          keepalive: true,
+        });
+      } catch {
+        // ignore unload errors
+      }
+      return { ok: true };
+    }
+
+    try {
+      return await this.postSidecarJson('/api/window-state', {
+        windowId: payload.windowId ?? this.getStandaloneWindowId(),
+        ...payload,
+      });
+    } catch {
+      return null;
+    }
   }
 
   async revealInFileManager(filePath: string): Promise<boolean> {

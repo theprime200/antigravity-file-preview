@@ -46,6 +46,10 @@ let pollTimer: number | null = null;
 let toastTimer: number | null = null;
 let loadingMessage: string | null = null;
 let paneDomReady = false;
+let dockedOutToStandalone = false;
+let dockedOutInfo: { filePath?: string; page?: number } = {};
+let standaloneCloseNotified = false;
+let pollInFlight = false;
 
 // Pane DOM refs
 let elBtnSidebar!: HTMLButtonElement;
@@ -54,7 +58,11 @@ let elSidebarBackdrop!: HTMLElement;
 let elTabsBar!: HTMLElement;
 let elBtnHome!: HTMLButtonElement;
 let elBtnPopout: HTMLButtonElement | null = null;
+let elBtnDockBack: HTMLButtonElement | null = null;
 let elBtnThemeToggle: HTMLButtonElement | null = null;
+let elToolbarBar!: HTMLElement;
+let elBodyArea!: HTMLElement;
+let elDockedVeil!: HTMLElement;
 let elFileHeaderPath!: HTMLElement;
 let elKindBadge!: HTMLElement;
 let elToolbarActions!: HTMLElement;
@@ -131,14 +139,14 @@ function ensurePaneDom(): void {
         }
         ${
           isStandalone
-            ? `<span class="fp-standalone-pill" title="已与当前对话实时同步，关闭窗口时自动清理临时侧边问答">独立窗口</span><button class="fp-icon-btn" id="btn-theme-toggle" title="切换深色 / 浅色外观">${bridge.getCurrentTheme() === 'dark' ? '☀' : '🌙'}</button>`
+            ? `<button class="fp-icon-btn fp-popout-btn" id="btn-dock-back" title="关闭独立窗口并自动切回 Antigravity 侧边栏继续显示"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M6.5 13.5h-4v-4"/><path d="M2.5 13.5 8 8"/><path d="M3.5 6.8V3.5a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H9.2"/></svg><span>回到主窗口</span></button><button class="fp-icon-btn" id="btn-theme-toggle" title="切换深色 / 浅色外观">${bridge.getCurrentTheme() === 'dark' ? '☀' : '🌙'}</button>`
             : ''
         }
         <button class="fp-icon-btn" id="btn-home" title="本对话文件总览">⌂</button>
       </div>
     </header>
 
-    <div class="fp-toolbar">
+    <div class="fp-toolbar" id="toolbar-bar">
       <div class="fp-path-form" style="cursor:default">
         <span class="fp-path-input" id="file-header-path" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--fp-text-secondary)"></span>
       </div>
@@ -146,7 +154,7 @@ function ensurePaneDom(): void {
       <div class="fp-toolbar-actions" id="toolbar-actions"></div>
     </div>
 
-    <div class="fp-body">
+    <div class="fp-body" id="body-area">
       <div class="fp-sidebar-backdrop" id="sidebar-backdrop"></div>
       <aside class="fp-sidebar" id="sidebar">
         <div class="fp-sidebar-header">
@@ -176,6 +184,8 @@ function ensurePaneDom(): void {
       </main>
     </div>
 
+    <div class="fp-docked-veil" id="docked-veil" style="display:none"></div>
+
     <footer class="fp-statusbar">
       <div class="fp-status-group" id="status-left"></div>
       <div class="fp-status-group" id="status-right"></div>
@@ -190,7 +200,11 @@ function ensurePaneDom(): void {
   elTabsBar = document.getElementById('tabs-bar')!;
   elBtnHome = document.getElementById('btn-home') as HTMLButtonElement;
   elBtnPopout = document.getElementById('btn-popout') as HTMLButtonElement | null;
+  elBtnDockBack = document.getElementById('btn-dock-back') as HTMLButtonElement | null;
   elBtnThemeToggle = document.getElementById('btn-theme-toggle') as HTMLButtonElement | null;
+  elToolbarBar = document.getElementById('toolbar-bar')!;
+  elBodyArea = document.getElementById('body-area')!;
+  elDockedVeil = document.getElementById('docked-veil')!;
   elFileHeaderPath = document.getElementById('file-header-path')!;
   elKindBadge = document.getElementById('kind-badge')!;
   elToolbarActions = document.getElementById('toolbar-actions')!;
@@ -697,21 +711,113 @@ function detectCurrentPageForPopout(): number | undefined {
   return undefined;
 }
 
-async function handlePopOutWindow(): Promise<void> {
+function notifyStandaloneClosedNow(): void {
+  if (!bridge.isStandaloneWindow() || standaloneCloseNotified) return;
+  standaloneCloseNotified = true;
+  const tab = getActiveTab();
+  void bridge.notifyWindowState(
+    {
+      action: 'closed',
+      filePath: tab?.path,
+      page: detectCurrentPageForPopout(),
+    },
+    true,
+  );
+}
+
+function renderDockedOutState(): void {
+  if (!paneDomReady) return;
+  const active = dockedOutToStandalone && !bridge.isStandaloneWindow();
+  elToolbarBar.style.display = active ? 'none' : '';
+  elBodyArea.style.display = active ? 'none' : '';
+  elDockedVeil.style.display = active ? 'flex' : 'none';
+  if (elBtnPopout) elBtnPopout.style.display = active ? 'none' : '';
+  if (!active) return;
+
+  const fileName = dockedOutInfo.filePath
+    ? dockedOutInfo.filePath.split(/[\\/]/).pop() || dockedOutInfo.filePath
+    : '';
+  const pageHint = dockedOutInfo.page ? ` · 第 ${dockedOutInfo.page} 页` : '';
+
+  elDockedVeil.innerHTML = `
+    <div class="fp-docked-card">
+      <div class="fp-docked-icon">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="14" rx="2.5"/><path d="M8 20h8"/><path d="M12 18v2"/></svg>
+      </div>
+      <div class="fp-docked-title">已在独立窗口中显示</div>
+      <div class="fp-docked-sub">
+        ${
+          fileName
+            ? `当前文件：<strong>${escapeHtml(fileName)}${escapeHtml(pageHint)}</strong><br/>`
+            : ''
+        }主窗口内已自动暂停渲染以释放空间与内存。<br/>关闭独立窗口后，预览会自动无缝切回这里继续显示。
+      </div>
+      <div class="fp-docked-actions">
+        <button type="button" class="fp-icon-btn primary" id="fp-btn-recall-standalone">↙ 收回至当前窗口</button>
+        <button type="button" class="fp-icon-btn" id="fp-btn-reopen-standalone">↗ 重新打开独立窗口</button>
+      </div>
+      <div class="fp-docked-tip">提示：若希望将 Antigravity 右侧栏本身也隐藏，点击上方标签的 × 或收起右侧栏即可。</div>
+    </div>
+  `;
+
+  elDockedVeil.querySelector<HTMLButtonElement>('#fp-btn-recall-standalone')!.onclick = async () => {
+    const res = await bridge.notifyWindowState({ action: 'recall' });
+    await restoreFromStandalone(res?.filePath ?? dockedOutInfo.filePath, res?.page ?? dockedOutInfo.page, true);
+  };
+  elDockedVeil.querySelector<HTMLButtonElement>('#fp-btn-reopen-standalone')!.onclick = () => {
+    void handlePopOutWindow(true);
+  };
+}
+
+function enterDockedOutMode(info?: { filePath?: string; page?: number }): void {
+  if (bridge.isStandaloneWindow()) return;
+  if (info?.filePath) dockedOutInfo.filePath = info.filePath;
+  if (info?.page) dockedOutInfo.page = info.page;
+  if (!dockedOutToStandalone) {
+    dockedOutToStandalone = true;
+    cleanupActiveView();
+    if (elContentHost) elContentHost.innerHTML = '';
+    if (elSubbar) elSubbar.style.display = 'none';
+  }
+  renderDockedOutState();
+  renderStatusBar();
+}
+
+async function restoreFromStandalone(
+  filePath?: string,
+  page?: number,
+  fromRecallButton = false,
+): Promise<void> {
+  if (!dockedOutToStandalone) return;
+  dockedOutToStandalone = false;
+  renderDockedOutState();
+  const targetFile = filePath || dockedOutInfo.filePath || getActiveTab()?.path;
+  dockedOutInfo = {};
+  if (targetFile) {
+    await openConversationFile(targetFile, { forceReload: true, page });
+  } else {
+    await renderAll();
+  }
+  showToast(fromRecallButton ? '已收回至当前窗口显示' : '独立窗口已关闭，已自动切回当前窗口');
+}
+
+async function handlePopOutWindow(reopen = false): Promise<void> {
   if (!bridge.canPopOut()) return;
   if (!currentConvId) {
     showToast('当前视图未绑定具体对话，无法打开独立窗口');
     return;
   }
   const tab = getActiveTab();
+  const filePath = reopen ? (dockedOutInfo.filePath || tab?.path) : tab?.path;
+  const page = reopen ? (dockedOutInfo.page ?? detectCurrentPageForPopout()) : detectCurrentPageForPopout();
   if (elBtnPopout) elBtnPopout.disabled = true;
   try {
     await bridge.popOutWindow({
-      filePath: tab?.path,
-      page: detectCurrentPageForPopout(),
+      filePath,
+      page,
       theme: bridge.getCurrentTheme(),
     });
-    showToast(tab ? `已在独立窗口中打开：${tab.name}` : '已打开独立文件预览窗口');
+    enterDockedOutMode({ filePath, page });
   } catch (err) {
     showToast(`打开独立窗口失败：${err instanceof Error ? err.message : String(err)}`);
   } finally {
@@ -723,6 +829,12 @@ async function renderAll(): Promise<void> {
   if (!paneDomReady) return;
   syncWindowTitle();
   renderTabs();
+  if (dockedOutToStandalone && !bridge.isStandaloneWindow()) {
+    renderDockedOutState();
+    renderStatusBar();
+    return;
+  }
+  renderDockedOutState();
   renderToolbar();
   renderSidebar();
   renderStatusBar();
@@ -774,7 +886,7 @@ function upsertTabFromPayload(payload: FilePreviewPayload): RenderableTab {
 
 async function openConversationFile(
   filePath: string,
-  options?: { forceReload?: boolean },
+  options?: { forceReload?: boolean; page?: number },
 ): Promise<void> {
   const trimmed = filePath.trim();
   if (!trimmed || !currentConvId) return;
@@ -796,11 +908,17 @@ async function openConversationFile(
     const res = await bridge.callTool<{
       file?: FilePreviewPayload;
       generatedFiles?: GeneratedFileRecord[];
-    }>('app_inspect_file', { filePath: trimmed });
+    }>('app_inspect_file', {
+      filePath: trimmed,
+      ...(options?.page && options.page > 0 ? { page: options.page } : {}),
+    });
 
     loadingMessage = null;
     if (Array.isArray(res.generatedFiles)) generatedFiles = res.generatedFiles;
     if (res.file) {
+      if (options?.page && options.page > 0) {
+        res.file.initialPage = options.page;
+      }
       upsertTabFromPayload(res.file);
       await renderAll();
     }
@@ -813,10 +931,135 @@ async function openConversationFile(
 
 // ---------- Per-Conversation Polling Loops ----------
 
+async function pollUpdatesOnce(): Promise<void> {
+  if (pollInFlight || surfaceMode !== 'pane' || !bridge.canCallServerTools()) {
+    return;
+  }
+  pollInFlight = true;
+  try {
+    // In Sidecar mode (embedded pane only), detect live conversation switch or ?file= URL navigation
+    if (bridge.isSidecarMode() && !bridge.isStandaloneWindow()) {
+      const liveConv = bridge.getConversationId();
+      const liveUrlFile = parseNormalizedSearchParams().get('file')?.trim() || '';
+      if (liveConv !== currentConvId || (liveUrlFile && liveUrlFile !== lastLoadedUrlFile)) {
+        dockedOutToStandalone = false;
+        dockedOutInfo = {};
+        await loadSidecarInitialView();
+        return;
+      }
+    }
+
+    if (!currentConvId) return;
+
+    const pollArgs: Record<string, unknown> = { surface: 'pane' };
+    if (bridge.isStandaloneWindow()) {
+      pollArgs.standalone = '1';
+      pollArgs.windowId = bridge.getStandaloneWindowId();
+      const activeTab = getActiveTab();
+      if (activeTab?.path) pollArgs.activeFile = activeTab.path;
+      const curPage = detectCurrentPageForPopout();
+      if (curPage) pollArgs.activePage = curPage;
+    }
+
+    const res = await bridge.callTool<{
+      conversationId?: string | null;
+      generatedFiles?: GeneratedFileRecord[];
+      paneCommand?: PaneCommand | null;
+      recallWindow?: boolean;
+      standaloneState?: {
+        active: boolean;
+        windowId?: string;
+        filePath?: string;
+        page?: number;
+        closedAt?: number;
+      } | null;
+    }>('app_poll_updates', pollArgs);
+
+    // Ignore stale response if conversation switched mid-flight
+    if (res.conversationId && res.conversationId !== currentConvId) return;
+
+    // 1. Standalone window recalled back to main Antigravity pane -> close cleanly
+    if (bridge.isStandaloneWindow() && res.recallWindow) {
+      standaloneCloseNotified = true;
+      window.close();
+      return;
+    }
+
+    // 2. Embedded Antigravity pane pauses/hides while standalone window is active,
+    //    and auto-restores (with latest file & page!) the instant standalone window closes!
+    if (!bridge.isStandaloneWindow() && res.standaloneState) {
+      if (res.standaloneState.active) {
+        enterDockedOutMode({
+          filePath: res.standaloneState.filePath,
+          page: res.standaloneState.page,
+        });
+      } else if (dockedOutToStandalone) {
+        await restoreFromStandalone(res.standaloneState.filePath, res.standaloneState.page, false);
+        return;
+      }
+    }
+
+    if (Array.isArray(res.generatedFiles)) {
+      const prevSig = generatedFiles.map((f) => `${f.path}:${f.recordedAt}`).join('|');
+      const nextSig = res.generatedFiles.map((f) => `${f.path}:${f.recordedAt}`).join('|');
+      const top = res.generatedFiles[0];
+      const topKey = top ? `${top.path}:${top.recordedAt}` : null;
+
+      if (prevSig !== nextSig) {
+        generatedFiles = res.generatedFiles;
+        renderSidebar();
+        renderStatusBar();
+        if (!getActiveTab() && !dockedOutToStandalone) renderHomeView();
+
+        if (
+          autoFollowNew &&
+          !dockedOutToStandalone &&
+          top &&
+          topKey &&
+          lastKnownTopGeneratedKey !== null &&
+          topKey !== lastKnownTopGeneratedKey &&
+          Date.now() - top.recordedAt < 8000
+        ) {
+          lastKnownTopGeneratedKey = topKey;
+          await openConversationFile(top.path, { forceReload: true });
+          showToast(`本对话新文件：${top.name}`);
+        } else if (lastKnownTopGeneratedKey === null) {
+          lastKnownTopGeneratedKey = topKey;
+        }
+      }
+    }
+
+    const cmd = res.paneCommand;
+    if (
+      cmd &&
+      cmd.id &&
+      cmd.id !== lastHandledCommandId &&
+      Date.now() - cmd.createdAt < 15_000
+    ) {
+      lastHandledCommandId = cmd.id;
+      if (!dockedOutToStandalone) {
+        await openConversationFile(cmd.filePath, { forceReload: true });
+        showToast(`已切换至 ${cmd.filePath.split(/[\\/]/).pop()}`);
+      }
+    }
+  } catch {
+    // ignore transient poll error
+  } finally {
+    pollInFlight = false;
+  }
+}
+
 function startPaneBackgroundLoops(): void {
   if (watchTimer) window.clearInterval(watchTimer);
   watchTimer = window.setInterval(async () => {
-    if (surfaceMode !== 'pane' || !autoWatch || !currentConvId || !bridge.canCallServerTools() || document.hidden) {
+    if (
+      surfaceMode !== 'pane' ||
+      !autoWatch ||
+      !currentConvId ||
+      !bridge.canCallServerTools() ||
+      document.hidden ||
+      dockedOutToStandalone
+    ) {
       return;
     }
     const tab = getActiveTab();
@@ -840,76 +1083,10 @@ function startPaneBackgroundLoops(): void {
   }, 2500);
 
   if (pollTimer) window.clearInterval(pollTimer);
-  pollTimer = window.setInterval(async () => {
-    if (surfaceMode !== 'pane' || !bridge.canCallServerTools() || document.hidden) {
-      return;
-    }
-
-    // In Sidecar mode, detect live conversation switch or ?file= URL navigation
-    if (bridge.isSidecarMode()) {
-      const liveConv = bridge.getConversationId();
-      const liveUrlFile = parseNormalizedSearchParams().get('file')?.trim() || '';
-      if (liveConv !== currentConvId || (liveUrlFile && liveUrlFile !== lastLoadedUrlFile)) {
-        await loadSidecarInitialView();
-        return;
-      }
-    }
-
-    if (!currentConvId) return;
-    try {
-      const res = await bridge.callTool<{
-        conversationId?: string | null;
-        generatedFiles?: GeneratedFileRecord[];
-        paneCommand?: PaneCommand | null;
-      }>('app_poll_updates', { surface: 'pane' });
-
-      // Ignore stale response if conversation switched mid-flight
-      if (res.conversationId && res.conversationId !== currentConvId) return;
-
-      if (Array.isArray(res.generatedFiles)) {
-        const prevSig = generatedFiles.map((f) => `${f.path}:${f.recordedAt}`).join('|');
-        const nextSig = res.generatedFiles.map((f) => `${f.path}:${f.recordedAt}`).join('|');
-        const top = res.generatedFiles[0];
-        const topKey = top ? `${top.path}:${top.recordedAt}` : null;
-
-        if (prevSig !== nextSig) {
-          generatedFiles = res.generatedFiles;
-          renderSidebar();
-          renderStatusBar();
-          if (!getActiveTab()) renderHomeView();
-
-          if (
-            autoFollowNew &&
-            top &&
-            topKey &&
-            lastKnownTopGeneratedKey !== null &&
-            topKey !== lastKnownTopGeneratedKey &&
-            Date.now() - top.recordedAt < 8000
-          ) {
-            lastKnownTopGeneratedKey = topKey;
-            await openConversationFile(top.path, { forceReload: true });
-            showToast(`本对话新文件：${top.name}`);
-          } else if (lastKnownTopGeneratedKey === null) {
-            lastKnownTopGeneratedKey = topKey;
-          }
-        }
-      }
-
-      const cmd = res.paneCommand;
-      if (
-        cmd &&
-        cmd.id &&
-        cmd.id !== lastHandledCommandId &&
-        Date.now() - cmd.createdAt < 15_000
-      ) {
-        lastHandledCommandId = cmd.id;
-        await openConversationFile(cmd.filePath, { forceReload: true });
-        showToast(`已切换至 ${cmd.filePath.split(/[\\/]/).pop()}`);
-      }
-    } catch {
-      // ignore transient poll error
-    }
-  }, 1400);
+  pollTimer = window.setInterval(() => {
+    if (document.hidden && !bridge.isStandaloneWindow()) return;
+    void pollUpdatesOnce();
+  }, 1100);
 }
 
 // ---------- Incoming Tool Notifications ----------
@@ -991,6 +1168,26 @@ function bindPaneEvents(): void {
 
   if (elBtnPopout) {
     elBtnPopout.onclick = () => void handlePopOutWindow();
+  }
+
+  if (elBtnDockBack) {
+    elBtnDockBack.onclick = () => {
+      notifyStandaloneClosedNow();
+      window.close();
+    };
+  }
+
+  if (bridge.isStandaloneWindow()) {
+    window.addEventListener('pagehide', notifyStandaloneClosedNow);
+    window.addEventListener('beforeunload', notifyStandaloneClosedNow);
+  } else {
+    // Snap back immediately when user closes standalone window and focus returns to Antigravity!
+    window.addEventListener('focus', () => {
+      if (dockedOutToStandalone) void pollUpdatesOnce();
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && dockedOutToStandalone) void pollUpdatesOnce();
+    });
   }
 
   if (elBtnThemeToggle) {

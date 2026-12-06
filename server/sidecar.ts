@@ -150,6 +150,30 @@ const store = new ConversationStore(dataDir);
 const qaManager = new SideQaManager(dataDir);
 const preloadJs = loadPreloadJs();
 
+interface StandaloneWindowState {
+  active: boolean;
+  windowId: string;
+  filePath?: string;
+  page?: number;
+  openedAt: number;
+  lastHeartbeat: number;
+  recallRequestedAt?: number;
+  closedAt?: number;
+}
+
+const standaloneWindows = new Map<string, StandaloneWindowState>();
+const STANDALONE_HEARTBEAT_TTL_MS = 6500;
+
+function getStandaloneState(convId: string): StandaloneWindowState | null {
+  const st = standaloneWindows.get(convId);
+  if (!st) return null;
+  if (st.active && Date.now() - st.lastHeartbeat > STANDALONE_HEARTBEAT_TTL_MS) {
+    st.active = false;
+    st.closedAt = Date.now();
+  }
+  return st;
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const text = JSON.stringify(body);
   res.writeHead(status, {
@@ -311,14 +335,61 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
         generatedFiles: [],
         paneCommand: null,
         paneAlive: false,
+        standaloneState: null,
+        recallWindow: false,
       });
     }
+
+    const isStandalonePoll = url.searchParams.get('standalone') === '1';
+    const pollWinId = url.searchParams.get('windowId')?.trim() || '';
+    const pollFile = url.searchParams.get('activeFile')?.trim() || '';
+    const rawPollPage = Number(url.searchParams.get('activePage') || 0);
+    const pollPage = Number.isFinite(rawPollPage) && rawPollPage > 0 ? Math.floor(rawPollPage) : undefined;
+
+    let recallWindow = false;
+    if (isStandalonePoll) {
+      const existing = standaloneWindows.get(convId);
+      if (existing && pollWinId && existing.windowId === pollWinId && existing.recallRequestedAt) {
+        recallWindow = true;
+      } else if (existing && pollWinId && existing.windowId !== pollWinId && existing.active) {
+        // A newer standalone window superseded this one
+        recallWindow = false;
+      } else {
+        const next: StandaloneWindowState = existing && (!pollWinId || existing.windowId === pollWinId)
+          ? existing
+          : {
+              active: true,
+              windowId: pollWinId || `win-${Date.now()}`,
+              openedAt: Date.now(),
+              lastHeartbeat: Date.now(),
+            };
+        if (!next.recallRequestedAt) {
+          next.active = true;
+          next.lastHeartbeat = Date.now();
+          if (pollFile) next.filePath = pollFile;
+          if (pollPage !== undefined) next.page = pollPage;
+          standaloneWindows.set(convId, next);
+        }
+      }
+    }
+
     store.recordPaneHeartbeat(convId);
+    const st = getStandaloneState(convId);
     return sendJson(res, 200, {
       conversationId: convId,
       generatedFiles: store.getFiles(convId),
       paneCommand: store.readPaneCommand(convId),
       paneAlive: true,
+      recallWindow,
+      standaloneState: st
+        ? {
+            active: st.active,
+            windowId: st.windowId,
+            filePath: st.filePath,
+            page: st.page,
+            closedAt: st.closedAt,
+          }
+        : null,
     });
   }
 
@@ -368,6 +439,7 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
       }
     }
 
+    const windowId = `win-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const q = new URLSearchParams();
     const token =
       process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN?.trim() ||
@@ -377,12 +449,14 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
     if (token) q.set('token', token);
     q.set('conversationId', targetConv);
     q.set('standalone', '1');
+    q.set('windowId', windowId);
     const theme = body.theme === 'light' || body.theme === 'dark' ? body.theme : 'dark';
     q.set('theme', theme);
     if (resolvedFile) q.set('file', resolvedFile);
     const pageNum = Number(body.page);
-    if (Number.isFinite(pageNum) && pageNum > 0) {
-      q.set('page', String(Math.floor(pageNum)));
+    const validPage = Number.isFinite(pageNum) && pageNum > 0 ? Math.floor(pageNum) : undefined;
+    if (validPage) {
+      q.set('page', String(validPage));
     }
 
     const targetUrl = `http://127.0.0.1:${actualListenPort}/?${q.toString()}`;
@@ -393,7 +467,78 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
     if (!launched.ok) {
       return sendJson(res, 500, { error: launched.error || '无法启动独立窗口' });
     }
-    return sendJson(res, 200, { ok: true, method: launched.method });
+    standaloneWindows.set(targetConv, {
+      active: true,
+      windowId,
+      filePath: resolvedFile || undefined,
+      page: validPage,
+      openedAt: Date.now(),
+      // Give initial launch a 12s grace window for browser startup before heartbeat TTL applies
+      lastHeartbeat: Date.now() + 6000,
+    });
+    return sendJson(res, 200, { ok: true, method: launched.method, windowId });
+  }
+
+  if (pathname === '/api/window-state' && req.method === 'POST') {
+    if (!validatePostToken(req, url)) {
+      return sendJson(res, 401, { error: 'unauthorized' });
+    }
+    const body = await readJsonBody(req);
+    const targetConv = (typeof body.conversationId === 'string' && body.conversationId.trim()) || convId;
+    if (!targetConv) return sendJson(res, 400, { error: 'missing conversationId' });
+
+    const action = typeof body.action === 'string' ? body.action : '';
+    const winId = typeof body.windowId === 'string' ? body.windowId.trim() : '';
+    const rawFile = typeof body.filePath === 'string' ? body.filePath.trim() : '';
+    const rawPage = Number(body.page);
+    const validPage = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : undefined;
+    const prev = standaloneWindows.get(targetConv);
+
+    if (action === 'closed') {
+      if (!prev || !winId || prev.windowId === winId) {
+        standaloneWindows.set(targetConv, {
+          active: false,
+          windowId: winId || prev?.windowId || '',
+          filePath: rawFile || prev?.filePath,
+          page: validPage ?? prev?.page,
+          openedAt: prev?.openedAt ?? Date.now(),
+          lastHeartbeat: Date.now(),
+          closedAt: Date.now(),
+        });
+      }
+      return sendJson(res, 200, { ok: true, active: false });
+    }
+
+    if (action === 'recall') {
+      if (prev) {
+        prev.active = false;
+        prev.recallRequestedAt = Date.now();
+        prev.closedAt = Date.now();
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        active: false,
+        filePath: prev?.filePath,
+        page: prev?.page,
+      });
+    }
+
+    if (action === 'heartbeat') {
+      if (prev && winId && prev.windowId === winId && prev.recallRequestedAt) {
+        return sendJson(res, 200, { ok: true, recallWindow: true });
+      }
+      standaloneWindows.set(targetConv, {
+        active: true,
+        windowId: winId || prev?.windowId || `win-${Date.now()}`,
+        filePath: rawFile || prev?.filePath,
+        page: validPage ?? prev?.page,
+        openedAt: prev?.openedAt ?? Date.now(),
+        lastHeartbeat: Date.now(),
+      });
+      return sendJson(res, 200, { ok: true, recallWindow: false });
+    }
+
+    return sendJson(res, 400, { error: 'invalid window-state action' });
   }
 
   if (pathname === '/api/reveal-file' && req.method === 'POST') {
