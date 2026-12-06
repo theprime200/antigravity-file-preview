@@ -1,4 +1,4 @@
-# File Preview (`file-preview` v2.6.1)
+# File Preview (`file-preview` v2.6.2)
 
 Antigravity **对话内一键跳转侧边栏预览**插件（UI Sidecar + MCP App + 自动 `PostToolUse` 追踪 Hook + 历史对话日志自动发现 + **隐身无痕侧边 AI 划词/框选问答**），严格按对话隔离，侧边提问不进项目/会话列表且关闭即自动彻底销毁。
 
