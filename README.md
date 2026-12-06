@@ -6,7 +6,7 @@
 
 ## 核心亮点
 
-- **一键侧边预览**：对话内点击 `[filename.ext](sidecar://file-preview/preview/?file=filename.ext)` 自动唤起右侧边栏并全宽渲染对应文件，同时提供 `preview_file` 与 `file_cards` MCP 工具。
+- **一键侧边预览 + 独立桌面窗口弹出**：对话内点击 `[filename.ext](sidecar://file-preview/preview/?file=filename.ext)` 自动唤起右侧边栏预览；点击右上角 **`独立窗口`**（或按 `Alt+P`）即可弹出无地址栏的原生独立桌面窗口（支持拖到副屏阅读、深浅主题切换、文件管理器定位，且继续与原对话实时同步新文件与隐身侧边问答）。
 - **严格按对话隔离 + 历史会话自动补齐**：结合 `PostToolUse` 实时追踪与对应会话 `transcript_full.jsonl` 自动发现，绝不跨对话泄露或访问其他会话文件（越权访问自动拒绝）。
 - **高质量离线多格式渲染（零外网 CDN 依赖）**：
   - **PDF (`mozilla/pdf.js` v4)**：内置离线中文字体 `standard_fonts` 与 CJK `cmaps`，支持可选文字层（`TextLayer`）、高 DPI 缩放、旋转与单页跳转。

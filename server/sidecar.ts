@@ -26,6 +26,7 @@ import {
   type SideQaProviderKind,
 } from './side-qa.js';
 import { resolveAppDataRoot } from './transcript-scanner.js';
+import { openStandaloneAppWindow, revealFileInOs } from './window-launcher.js';
 
 function resolveDataDir(): string {
   if (process.env.PLUGIN_DATA) return process.env.PLUGIN_DATA;
@@ -92,12 +93,18 @@ function readAssetFresh(filename: 'app.js' | 'app.css'): string {
   return readFileSync(filePath, 'utf8');
 }
 
-function buildShellHtml(token: string): string {
+function buildShellHtml(token: string, themeHint?: 'dark' | 'light'): string {
   const q = token ? `?token=${encodeURIComponent(token)}` : '';
+  const themeAttr =
+    themeHint === 'dark'
+      ? ' data-theme="dark" class="dark"'
+      : themeHint === 'light'
+        ? ' data-theme="light"'
+        : '';
   // Zero inline scripts or styles so strict sidecar CSP passes 100%,
   // and ?token= is attached to every subresource so cross-origin iframes never get 401.
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN"${themeAttr}>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -324,6 +331,8 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
     const rawFile = url.searchParams.get('file') || url.searchParams.get('filePath') || '';
     const mode = (url.searchParams.get('mode') || 'auto') as 'auto' | 'rendered' | 'source' | 'hex';
     const sheet = url.searchParams.get('sheet') || undefined;
+    const rawPage = Number(url.searchParams.get('page') || 0);
+    const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : undefined;
     if (!convId) {
       return sendJson(res, 403, { error: '当前视图未绑定到具体对话，无法读取文件。' });
     }
@@ -333,12 +342,79 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
         error: `文件「${basename(rawFile) || rawFile}」不属于当前对话，已阻止跨对话访问。`,
       });
     }
-    const payload = await inspectFile(resolved, { forTrajectory: false, mode, sheet });
+    const payload = await inspectFile(resolved, { forTrajectory: false, mode, sheet, page });
     return sendJson(res, 200, {
       conversationId: convId,
       file: payload,
       generatedFiles: store.getFiles(convId),
     });
+  }
+
+  if (pathname === '/api/popout' && req.method === 'POST') {
+    if (!validatePostToken(req, url)) {
+      return sendJson(res, 401, { error: 'unauthorized' });
+    }
+    const body = await readJsonBody(req);
+    const targetConv = (typeof body.conversationId === 'string' && body.conversationId.trim()) || convId;
+    if (!targetConv) {
+      return sendJson(res, 400, { error: '当前视图未绑定具体对话，无法打开独立窗口。' });
+    }
+    const rawFile = typeof body.filePath === 'string' ? body.filePath.trim() : '';
+    let resolvedFile: string | null = null;
+    if (rawFile) {
+      resolvedFile = resolveConversationFileParam(targetConv, rawFile);
+      if (!resolvedFile) {
+        return sendJson(res, 403, { error: '该文件不属于当前对话，已阻止打开独立窗口。' });
+      }
+    }
+
+    const q = new URLSearchParams();
+    const token =
+      process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN?.trim() ||
+      url.searchParams.get('token')?.trim() ||
+      String(req.headers['x-sidecar-token'] || '').trim() ||
+      '';
+    if (token) q.set('token', token);
+    q.set('conversationId', targetConv);
+    q.set('standalone', '1');
+    const theme = body.theme === 'light' || body.theme === 'dark' ? body.theme : 'dark';
+    q.set('theme', theme);
+    if (resolvedFile) q.set('file', resolvedFile);
+    const pageNum = Number(body.page);
+    if (Number.isFinite(pageNum) && pageNum > 0) {
+      q.set('page', String(Math.floor(pageNum)));
+    }
+
+    const targetUrl = `http://127.0.0.1:${actualListenPort}/?${q.toString()}`;
+    const launched = openStandaloneAppWindow(targetUrl, {
+      width: typeof body.width === 'number' ? body.width : 1280,
+      height: typeof body.height === 'number' ? body.height : 860,
+    });
+    if (!launched.ok) {
+      return sendJson(res, 500, { error: launched.error || '无法启动独立窗口' });
+    }
+    return sendJson(res, 200, { ok: true, method: launched.method });
+  }
+
+  if (pathname === '/api/reveal-file' && req.method === 'POST') {
+    if (!validatePostToken(req, url)) {
+      return sendJson(res, 401, { error: 'unauthorized' });
+    }
+    const body = await readJsonBody(req);
+    const targetConv = (typeof body.conversationId === 'string' && body.conversationId.trim()) || convId;
+    const rawFile = typeof body.filePath === 'string' ? body.filePath.trim() : '';
+    if (!targetConv || !rawFile) {
+      return sendJson(res, 400, { error: '缺少对话 ID 或文件路径' });
+    }
+    const resolved = resolveConversationFileParam(targetConv, rawFile);
+    if (!resolved) {
+      return sendJson(res, 403, { error: '该文件不属于当前对话' });
+    }
+    const result = revealFileInOs(resolved);
+    if (!result.ok) {
+      return sendJson(res, 500, { error: result.error || '无法在文件管理器中定位文件' });
+    }
+    return sendJson(res, 200, { ok: true });
   }
 
   if (pathname === '/api/chunk') {
@@ -620,6 +696,7 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
 }
 
 const port = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT || 0);
+let actualListenPort = port;
 
 const server = createServer(async (req, res) => {
   const rawUrl = req.url || '/';
@@ -666,12 +743,15 @@ const server = createServer(async (req, res) => {
       String(req.headers['x-sidecar-token'] || '') ||
       process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
       '';
+    const rawTheme = url.searchParams.get('theme');
+    const themeHint: 'dark' | 'light' | undefined =
+      rawTheme === 'dark' || rawTheme === 'light' ? rawTheme : undefined;
     process.stderr.write(`[file-preview-sidecar] page ${req.method} ${safeLogUrl} (hasToken=${Boolean(token)})\n`);
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
     });
-    res.end(buildShellHtml(token));
+    res.end(buildShellHtml(token, themeHint));
   } catch (err) {
     process.stderr.write(`[file-preview-sidecar] err ${safeLogUrl}: ${err instanceof Error ? err.message : String(err)}\n`);
     sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -680,6 +760,6 @@ const server = createServer(async (req, res) => {
 
 server.listen(port, '127.0.0.1', () => {
   const addr = server.address();
-  const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-  process.stderr.write(`[file-preview-sidecar] listening on http://127.0.0.1:${actualPort} (dataDir=${dataDir})\n`);
+  actualListenPort = typeof addr === 'object' && addr ? addr.port : port;
+  process.stderr.write(`[file-preview-sidecar] listening on http://127.0.0.1:${actualListenPort} (dataDir=${dataDir})\n`);
 });

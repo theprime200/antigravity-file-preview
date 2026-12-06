@@ -79,6 +79,27 @@ export class McpAppBridge {
     return this.mode === 'sidecar';
   }
 
+  isStandaloneWindow(): boolean {
+    return parseNormalizedSearchParams().get('standalone') === '1';
+  }
+
+  canPopOut(): boolean {
+    return this.connected && this.mode === 'sidecar' && !this.isStandaloneWindow();
+  }
+
+  getCurrentTheme(): 'dark' | 'light' {
+    return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+  }
+
+  setManualTheme(theme: 'dark' | 'light'): void {
+    this.manualThemeOverride = theme;
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    applyDocumentTheme(theme);
+  }
+
+  private manualThemeOverride: 'dark' | 'light' | null = null;
+
   private detectSidecarMode(): boolean {
     if (typeof window.sidecar !== 'undefined') return true;
     // Served directly from local sidecar HTTP server (e.g. http://localhost:<port>/?file=...)
@@ -92,12 +113,25 @@ export class McpAppBridge {
   }
 
   private syncSidecarTheme(): void {
+    const urlTheme = parseNormalizedSearchParams().get('theme');
+    if (urlTheme === 'dark' || urlTheme === 'light') {
+      this.manualThemeOverride = urlTheme;
+    }
+
     const applyFromRootBg = () => {
+      if (this.manualThemeOverride) {
+        const t = this.manualThemeOverride;
+        document.documentElement.dataset.theme = t;
+        document.documentElement.classList.toggle('dark', t === 'dark');
+        applyDocumentTheme(t);
+        return;
+      }
       const bgVar = getComputedStyle(document.documentElement).getPropertyValue('--background').trim();
       if (!bgVar) {
         const dark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
         const theme = dark ? 'dark' : 'light';
         document.documentElement.dataset.theme = theme;
+        document.documentElement.classList.toggle('dark', theme === 'dark');
         applyDocumentTheme(theme);
         return;
       }
@@ -113,11 +147,13 @@ export class McpAppBridge {
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       const theme = lum < 0.5 ? 'dark' : 'light';
       document.documentElement.dataset.theme = theme;
+      document.documentElement.classList.toggle('dark', theme === 'dark');
       applyDocumentTheme(theme);
     };
 
     window.addEventListener('message', (event) => {
       if (event.data?.type === 'theme-change' && event.data?.payload?.cssVariables) {
+        this.manualThemeOverride = null;
         for (const [k, v] of Object.entries(event.data.payload.cssVariables as Record<string, string>)) {
           document.documentElement.style.setProperty(k, v);
         }
@@ -126,7 +162,9 @@ export class McpAppBridge {
     });
 
     applyFromRootBg();
-    const obs = new MutationObserver(() => applyFromRootBg());
+    const obs = new MutationObserver(() => {
+      if (!this.manualThemeOverride) applyFromRootBg();
+    });
     obs.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] });
   }
 
@@ -593,6 +631,35 @@ export class McpAppBridge {
     }
     if (!this.app || !this.canOpenLinks()) return;
     await this.app.openLink({ url });
+  }
+
+  async popOutWindow(opts?: {
+    filePath?: string;
+    page?: number;
+    theme?: 'dark' | 'light';
+    width?: number;
+    height?: number;
+  }): Promise<{ ok: boolean; method?: string }> {
+    if (!this.canPopOut()) {
+      throw new Error('当前视图不支持打开独立窗口');
+    }
+    return this.postSidecarJson<{ ok: boolean; method?: string }>('/api/popout', {
+      filePath: opts?.filePath,
+      page: opts?.page,
+      theme: opts?.theme ?? this.getCurrentTheme(),
+      width: opts?.width ?? 1280,
+      height: opts?.height ?? 860,
+    });
+  }
+
+  async revealInFileManager(filePath: string): Promise<boolean> {
+    if (!this.connected || this.mode !== 'sidecar') return false;
+    try {
+      const res = await this.postSidecarJson<{ ok?: boolean }>('/api/reveal-file', { filePath });
+      return Boolean(res?.ok);
+    } catch {
+      return false;
+    }
   }
 
   async openInNativeEditor(fileUri: string): Promise<boolean> {

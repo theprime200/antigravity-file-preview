@@ -53,6 +53,8 @@ let elBtnSidebarCount!: HTMLElement;
 let elSidebarBackdrop!: HTMLElement;
 let elTabsBar!: HTMLElement;
 let elBtnHome!: HTMLButtonElement;
+let elBtnPopout: HTMLButtonElement | null = null;
+let elBtnThemeToggle: HTMLButtonElement | null = null;
 let elFileHeaderPath!: HTMLElement;
 let elKindBadge!: HTMLElement;
 let elToolbarActions!: HTMLElement;
@@ -111,6 +113,9 @@ function ensurePaneDom(): void {
   document.documentElement.classList.remove('fp-inline-mode');
   document.body.classList.remove('fp-inline-mode');
 
+  const isStandalone = bridge.isStandaloneWindow();
+  const canPopout = bridge.canPopOut();
+
   rootEl.innerHTML = `
     <header class="fp-tabbar">
       <button class="fp-icon-btn" id="btn-sidebar" title="切换本对话文件列表 (Ctrl+B)">
@@ -118,7 +123,19 @@ function ensurePaneDom(): void {
         <span class="fp-count-pill" id="btn-sidebar-count">0</span>
       </button>
       <div class="fp-tabs-scroll" id="tabs-bar"></div>
-      <button class="fp-icon-btn" id="btn-home" title="本对话文件总览">⌂</button>
+      <div class="fp-tabbar-right">
+        ${
+          canPopout
+            ? `<button class="fp-icon-btn fp-popout-btn" id="btn-popout" title="弹出为独立桌面窗口（可拖到副屏，实时同步本对话新文件，Alt+P）"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9.5 2.5h4v4"/><path d="M13.5 2.5 8 8"/><path d="M12.5 9.2v3.3a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.3"/></svg><span>独立窗口</span></button>`
+            : ''
+        }
+        ${
+          isStandalone
+            ? `<span class="fp-standalone-pill" title="已与当前对话实时同步，关闭窗口时自动清理临时侧边问答">独立窗口</span><button class="fp-icon-btn" id="btn-theme-toggle" title="切换深色 / 浅色外观">${bridge.getCurrentTheme() === 'dark' ? '☀' : '🌙'}</button>`
+            : ''
+        }
+        <button class="fp-icon-btn" id="btn-home" title="本对话文件总览">⌂</button>
+      </div>
     </header>
 
     <div class="fp-toolbar">
@@ -172,6 +189,8 @@ function ensurePaneDom(): void {
   elSidebarBackdrop = document.getElementById('sidebar-backdrop')!;
   elTabsBar = document.getElementById('tabs-bar')!;
   elBtnHome = document.getElementById('btn-home') as HTMLButtonElement;
+  elBtnPopout = document.getElementById('btn-popout') as HTMLButtonElement | null;
+  elBtnThemeToggle = document.getElementById('btn-theme-toggle') as HTMLButtonElement | null;
   elFileHeaderPath = document.getElementById('file-header-path')!;
   elKindBadge = document.getElementById('kind-badge')!;
   elToolbarActions = document.getElementById('toolbar-actions')!;
@@ -441,15 +460,27 @@ function renderToolbar(): void {
   }
 
   if (bridge.isConnected() && tab.payload.fileUrl) {
-    const editBtn = document.createElement('button');
-    editBtn.className = 'fp-icon-btn';
-    editBtn.title = '在 Antigravity 原生文件视图中打开';
-    editBtn.textContent = '打开';
-    editBtn.onclick = async () => {
-      const ok = await bridge.openInNativeEditor(tab.payload.fileUrl);
-      if (!ok) showToast('当前视图不支持打开原生文件标签');
-    };
-    elToolbarActions.appendChild(editBtn);
+    if (bridge.isStandaloneWindow()) {
+      const revealBtn = document.createElement('button');
+      revealBtn.className = 'fp-icon-btn';
+      revealBtn.title = '在系统文件管理器中定位该文件';
+      revealBtn.textContent = '定位';
+      revealBtn.onclick = async () => {
+        const ok = await bridge.revealInFileManager(tab.path);
+        if (!ok) showToast('无法在文件管理器中定位该文件');
+      };
+      elToolbarActions.appendChild(revealBtn);
+    } else {
+      const editBtn = document.createElement('button');
+      editBtn.className = 'fp-icon-btn';
+      editBtn.title = '在 Antigravity 原生文件视图中打开';
+      editBtn.textContent = '打开';
+      editBtn.onclick = async () => {
+        const ok = await bridge.openInNativeEditor(tab.payload.fileUrl);
+        if (!ok) showToast('当前视图不支持打开原生文件标签');
+      };
+      elToolbarActions.appendChild(editBtn);
+    }
   }
 }
 
@@ -641,8 +672,56 @@ async function renderViewport(): Promise<void> {
   }
 }
 
+function syncWindowTitle(): void {
+  const tab = getActiveTab();
+  if (tab) {
+    document.title = `${tab.name} — 文件预览`;
+  } else if (currentConvId) {
+    document.title = `文件预览 · ${shortConvTag(currentConvId)}`;
+  } else {
+    document.title = '文件预览';
+  }
+}
+
+function detectCurrentPageForPopout(): number | undefined {
+  const pptxActive = elContentHost?.querySelector<HTMLElement>('.fp-pptx-active-card[data-slide]');
+  if (pptxActive?.dataset.slide) {
+    const n = Number(pptxActive.dataset.slide);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  const pdfInput = elSubbar?.querySelector<HTMLInputElement>('input[type="number"]');
+  if (pdfInput) {
+    const n = Number(pdfInput.value);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return undefined;
+}
+
+async function handlePopOutWindow(): Promise<void> {
+  if (!bridge.canPopOut()) return;
+  if (!currentConvId) {
+    showToast('当前视图未绑定具体对话，无法打开独立窗口');
+    return;
+  }
+  const tab = getActiveTab();
+  if (elBtnPopout) elBtnPopout.disabled = true;
+  try {
+    await bridge.popOutWindow({
+      filePath: tab?.path,
+      page: detectCurrentPageForPopout(),
+      theme: bridge.getCurrentTheme(),
+    });
+    showToast(tab ? `已在独立窗口中打开：${tab.name}` : '已打开独立文件预览窗口');
+  } catch (err) {
+    showToast(`打开独立窗口失败：${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    if (elBtnPopout) elBtnPopout.disabled = false;
+  }
+}
+
 async function renderAll(): Promise<void> {
   if (!paneDomReady) return;
+  syncWindowTitle();
   renderTabs();
   renderToolbar();
   renderSidebar();
@@ -910,6 +989,20 @@ function bindPaneEvents(): void {
     void renderAll();
   };
 
+  if (elBtnPopout) {
+    elBtnPopout.onclick = () => void handlePopOutWindow();
+  }
+
+  if (elBtnThemeToggle) {
+    elBtnThemeToggle.onclick = () => {
+      const next = bridge.getCurrentTheme() === 'dark' ? 'light' : 'dark';
+      bridge.setManualTheme(next);
+      if (elBtnThemeToggle) {
+        elBtnThemeToggle.textContent = next === 'dark' ? '☀' : '🌙';
+      }
+    };
+  }
+
   elBtnAutoFollow.onclick = () => {
     autoFollowNew = !autoFollowNew;
     renderSidebar();
@@ -934,6 +1027,11 @@ function bindPaneEvents(): void {
 
   window.addEventListener('keydown', (e) => {
     if (surfaceMode !== 'pane') return;
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'p' && bridge.canPopOut()) {
+      e.preventDefault();
+      void handlePopOutWindow();
+      return;
+    }
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) return;
     const k = e.key.toLowerCase();
