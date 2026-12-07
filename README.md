@@ -7,7 +7,7 @@
 ## 核心亮点
 
 - **一键侧边预览 + 独立桌面窗口弹出**：对话内点击 `[filename.ext](sidecar://file-preview/preview/?file=filename.ext)` 自动唤起右侧边栏预览；点击右上角 **`独立窗口`**（或按 `Alt+P`）即可弹出无地址栏的原生独立桌面窗口（支持拖到副屏阅读、深浅主题切换、文件管理器定位，且继续与原对话实时同步新文件与隐身侧边问答）。
-- **严格按对话隔离 + 历史会话自动补齐**：结合 `PostToolUse` 实时追踪与对应会话 `transcript_full.jsonl` 自动发现，绝不跨对话泄露或访问其他会话文件（越权访问自动拒绝）。
+- **严格按对话隔离 + 交付成品智能筛选**：结合 `PostToolUse` 实时追踪与对应会话 `transcript_full.jsonl` 自动发现，绝不跨对话泄露或访问其他会话文件（越权访问自动拒绝）。文件列表与自动跟随默认聚焦 **交付成品（PPTX / Word / Excel / PDF）**，自动隐藏 `.py` / `.cmd` / `.md` 等过程脚本文件以及 `~$` Office 临时锁文件，同时支持一键切换「成品 / 媒体 / 全部」及按 PPT / Word / Excel / PDF 细分筛选（且聊天内显式点击的 `sidecar://` 链接始终可随时直开）。
 - **高质量离线多格式渲染（零外网 CDN 依赖）**：
   - **PDF (`mozilla/pdf.js` v4)**：内置离线中文字体 `standard_fonts` 与 CJK `cmaps`，支持可选文字层（`TextLayer`）、高 DPI 缩放、旋转与单页跳转。
   - **Word `.docx` (`VolodymyrBaydalka/docxjs` `docx-preview`)**：原生分页排版还原（含满幅封面背景图层级、三线表、纵横向合并单元格、页眉页脚与内嵌图片），窄屏自动适应宽度，并支持一键切换 Mammoth 兼容文本视图。

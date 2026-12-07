@@ -10,6 +10,7 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { readPreviewBinarySlice } from './emf-helper.js';
+import { normalizeFilterMode } from './file-filter.js';
 import {
   detectFileKind,
   readFileSlice,
@@ -110,7 +111,7 @@ let cachedClientWorkspaceDirs: string[] = [];
 const server = new Server(
   {
     name: 'file-preview',
-    version: '2.4.0',
+    version: '2.7.0',
   },
   {
     capabilities: {
@@ -530,6 +531,18 @@ const TOOLS = [
     },
     _meta: APP_ONLY_META,
   },
+  {
+    name: 'app_set_preferences',
+    title: 'Save file preview list filter preferences',
+    description: 'Internal app tool: persist conversation file filter mode (deliverables/media/all).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fileFilterMode: { type: 'string', enum: ['deliverables', 'media', 'all'] },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
 ];
 
 server.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -721,6 +734,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
               action: 'home',
               conversationId,
               generatedFiles: convFiles,
+              preferences: conversationStore.getPreferences(),
             },
           );
         }
@@ -757,6 +771,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             conversationId,
             file: payload,
             generatedFiles: conversationStore.getFiles(conversationId),
+            preferences: conversationStore.getPreferences(),
           },
         );
       }
@@ -768,6 +783,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             generatedFiles: [],
             paneCommand: null,
             paneAlive: false,
+            preferences: conversationStore.getPreferences(),
           });
         }
         if (args.surface !== 'inline') {
@@ -778,6 +794,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           generatedFiles: conversationStore.getFiles(conversationId),
           paneCommand: conversationStore.readPaneCommand(conversationId),
           paneAlive: conversationStore.isPaneAlive(conversationId),
+          preferences: conversationStore.getPreferences(),
         });
       }
 
@@ -995,6 +1012,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           return okResult('ok', saved as unknown as Record<string, unknown>);
         }
         return okResult('ok', qaManager.getPublicConfig() as unknown as Record<string, unknown>);
+      }
+
+      case 'app_set_preferences': {
+        const saved = conversationStore.setPreferences({
+          fileFilterMode: normalizeFilterMode(args.fileFilterMode),
+        });
+        return okResult('ok', saved as unknown as Record<string, unknown>);
       }
 
       default:

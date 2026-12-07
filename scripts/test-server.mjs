@@ -320,6 +320,37 @@ try {
   assert.deepEqual(freshConv.structuredContent.generatedFiles, []);
   console.log(`✓ Historical conversation transcript auto-discovery + strict isolation verified`);
 
+  // 10. v2.7.0 Deliverable-first filter preferences + Office temp lock file exclusion
+  const pollPrefsDefault = await callWithConv('app_poll_updates', { surface: 'pane' }, 'conv-AAA-111');
+  assert.equal(pollPrefsDefault.structuredContent.preferences?.fileFilterMode, 'deliverables');
+  const savedAll = await callWithConv('app_set_preferences', { fileFilterMode: 'all' }, 'conv-AAA-111');
+  assert.equal(savedAll.structuredContent.fileFilterMode, 'all');
+  const pollPrefsAfter = await callWithConv('app_poll_updates', { surface: 'pane' }, 'conv-AAA-111');
+  assert.equal(pollPrefsAfter.structuredContent.preferences?.fileFilterMode, 'all');
+  // Reset back to default deliverables
+  await callWithConv('app_set_preferences', { fileFilterMode: 'deliverables' }, 'conv-AAA-111');
+
+  // Transient Office lock file (~$report.docx) written by hook must NEVER appear in generatedFiles
+  const officeLockFile = join(sampleDir, '~$report.docx');
+  writeFileSync(officeLockFile, 'lock', 'utf8');
+  execFileSync('node', [hookBin], {
+    input: JSON.stringify({
+      hookEventName: 'PostToolUse',
+      conversationId: 'conv-AAA-111',
+      cwd: sampleDir,
+      workspacePaths: [sampleDir],
+      toolCall: { id: 'tc-lock', name: 'write_file', args: { Path: officeLockFile } },
+    }),
+    env: { ...process.env, PLUGIN_DATA: tempDataDir },
+    encoding: 'utf8',
+  });
+  const pollAfterLock = await callWithConv('app_poll_updates', { surface: 'pane' }, 'conv-AAA-111');
+  assert.ok(
+    pollAfterLock.structuredContent.generatedFiles.every((f) => !f.name.startsWith('~$')),
+    'Transient ~$ Office lock files must be excluded',
+  );
+  console.log(`✓ v2.7.0 deliverable filter preferences persistence & ~$ Office lock exclusion verified`);
+
   console.log('\nALL STRICT PER-CONVERSATION ISOLATION TESTS PASSED!');
 } finally {
   await client.close();

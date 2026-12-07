@@ -2,7 +2,7 @@
   "name": "file-preview",
   "displayName": "文件预览 (File Preview)",
   "description": "对话内点击文件名即可一键打开右侧边栏跳转到插件预览，且严格按对话隔离（绝不显示其他对话文件）。支持 Markdown+公式、PDF、Word、Excel/CSV、PPTX、Notebook、图片/SVG、JSON/YAML、HTML、音视频、ZIP 与代码。",
-  "version": "2.6.2",
+  "version": "2.7.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "帮我生成一份分析报告和 Excel 表格，并附上一点即开的侧边预览链接",

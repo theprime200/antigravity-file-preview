@@ -1,4 +1,14 @@
 import './styles.css';
+import {
+  DEFAULT_FILE_FILTER_MODE,
+  filterConversationFiles,
+  normalizeFilterMode,
+  summarizeFileCategories,
+  type DeliverableSubFilter,
+  type FileCategoryCounts,
+  type FileFilterMode,
+  type FilePreviewPreferences,
+} from '../server/file-filter.js';
 import type { GeneratedFileRecord, PaneCommand } from '../server/session-types.js';
 import type { FilePreviewPayload } from '../server/types.js';
 import { mountInlineCardsSurface, type InlineCardItem } from './inline-cards.js';
@@ -27,6 +37,9 @@ let tabs: RenderableTab[] = [];
 let activeTabId: string | null = null;
 let generatedFiles: GeneratedFileRecord[] = [];
 let filterQuery = '';
+let fileFilterMode: FileFilterMode = loadInitialFilterMode();
+let deliverableSubFilter: DeliverableSubFilter = 'all';
+let lastLocalFilterChangeAt = 0;
 let sidebarOpen = window.innerWidth >= 960;
 let wordWrap = false;
 let fontSize = 12.5;
@@ -66,6 +79,8 @@ let elKindBadge!: HTMLElement;
 let elToolbarActions!: HTMLElement;
 let elSidebar!: HTMLElement;
 let elGenCountPill!: HTMLElement;
+let elSidebarFilterBar!: HTMLElement;
+let elSidebarSubFilterBar!: HTMLElement;
 let elSidebarFilter!: HTMLInputElement;
 let elBtnAutoFollow!: HTMLButtonElement;
 let elBtnClearGen!: HTMLButtonElement;
@@ -97,6 +112,73 @@ function shortConvTag(id: string | null): string {
   return `对话 #${id.slice(0, 8)}`;
 }
 
+function loadInitialFilterMode(): FileFilterMode {
+  try {
+    const raw = window.localStorage?.getItem('fp.fileFilterMode');
+    if (raw) return normalizeFilterMode(raw);
+  } catch {
+    // ignore storage errors in sandboxed iframes
+  }
+  return DEFAULT_FILE_FILTER_MODE;
+}
+
+function saveLocalFilterMode(mode: FileFilterMode): void {
+  try {
+    window.localStorage?.setItem('fp.fileFilterMode', mode);
+  } catch {
+    // ignore
+  }
+}
+
+function getScopedFiles(files: readonly GeneratedFileRecord[] = generatedFiles): GeneratedFileRecord[] {
+  return filterConversationFiles(files, fileFilterMode, deliverableSubFilter, '');
+}
+
+function syncLastKnownTopKey(files: readonly GeneratedFileRecord[] = generatedFiles): void {
+  const top = getScopedFiles(files)[0];
+  lastKnownTopGeneratedKey = top ? `${top.path}:${top.recordedAt}` : '';
+}
+
+function setFileFilterMode(mode: FileFilterMode, persist = true): void {
+  if (fileFilterMode === mode && deliverableSubFilter === 'all') return;
+  fileFilterMode = mode;
+  deliverableSubFilter = 'all';
+  saveLocalFilterMode(mode);
+  syncLastKnownTopKey(generatedFiles);
+  if (persist) {
+    lastLocalFilterChangeAt = Date.now();
+    void bridge.saveFileFilterMode(mode);
+  }
+  renderSidebar();
+  renderStatusBar();
+  if (!getActiveTab()) renderHomeView();
+}
+
+function setDeliverableSubFilter(sub: DeliverableSubFilter): void {
+  if (deliverableSubFilter === sub) return;
+  deliverableSubFilter = sub;
+  syncLastKnownTopKey(generatedFiles);
+  renderSidebar();
+  renderStatusBar();
+  if (!getActiveTab()) renderHomeView();
+}
+
+function applyIncomingPreferences(prefs?: Partial<FilePreviewPreferences> | null): void {
+  if (!prefs || typeof prefs.fileFilterMode !== 'string') return;
+  if (Date.now() - lastLocalFilterChangeAt < 2500) return;
+  const normalized = normalizeFilterMode(prefs.fileFilterMode);
+  if (normalized === fileFilterMode) return;
+  fileFilterMode = normalized;
+  deliverableSubFilter = 'all';
+  saveLocalFilterMode(normalized);
+  syncLastKnownTopKey(generatedFiles);
+  if (paneDomReady) {
+    renderSidebar();
+    renderStatusBar();
+    if (!getActiveTab()) renderHomeView();
+  }
+}
+
 function resetConversationState(nextConvId: string | null): void {
   for (const t of tabs) {
     if (t.blobUrl) URL.revokeObjectURL(t.blobUrl);
@@ -105,6 +187,7 @@ function resetConversationState(nextConvId: string | null): void {
   activeTabId = null;
   generatedFiles = [];
   filterQuery = '';
+  deliverableSubFilter = 'all';
   lastHandledCommandId = null;
   lastKnownTopGeneratedKey = null;
   currentConvId = nextConvId;
@@ -162,13 +245,15 @@ function ensurePaneDom(): void {
               <span class="fp-count-pill" id="gen-count-pill">0</span>
             </span>
             <div style="display:inline-flex;gap:2px">
-              <button class="fp-icon-btn active" id="btn-autofollow" style="height:22px;font-size:11px;padding:0 6px" title="本对话生成新文件时自动预览">跟随</button>
+              <button class="fp-icon-btn active" id="btn-autofollow" style="height:22px;font-size:11px;padding:0 6px" title="本对话生成新成品文件时自动预览（遵循当前筛选模式）">跟随</button>
               <button class="fp-icon-btn" id="btn-clear-gen" style="height:22px;font-size:11px;padding:0 6px" title="清空当前对话的文件列表">清空</button>
             </div>
           </div>
+          <div class="fp-filter-bar" id="sidebar-filter-bar"></div>
+          <div class="fp-subfilter-bar" id="sidebar-subfilter-bar" style="display:none"></div>
           <div class="fp-sidebar-search">
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="7" cy="7" r="4.6"/><path d="m10.5 10.5 3.2 3.2"/></svg>
-            <input id="sidebar-filter" type="text" placeholder="筛选本对话内的文件..." />
+            <input id="sidebar-filter" type="text" placeholder="筛选交付成品..." />
           </div>
         </div>
         <div class="fp-file-list" id="file-list"></div>
@@ -203,6 +288,8 @@ function ensurePaneDom(): void {
   elToolbarActions = document.getElementById('toolbar-actions')!;
   elSidebar = document.getElementById('sidebar')!;
   elGenCountPill = document.getElementById('gen-count-pill')!;
+  elSidebarFilterBar = document.getElementById('sidebar-filter-bar')!;
+  elSidebarSubFilterBar = document.getElementById('sidebar-subfilter-bar')!;
   elSidebarFilter = document.getElementById('sidebar-filter') as HTMLInputElement;
   elBtnAutoFollow = document.getElementById('btn-autofollow') as HTMLButtonElement;
   elBtnClearGen = document.getElementById('btn-clear-gen') as HTMLButtonElement;
@@ -247,14 +334,121 @@ function getActiveTab(): RenderableTab | null {
 
 // ---------- Sidebar Rendering (Strictly Current Conversation Only) ----------
 
+const DELIVERABLE_SUB_META: Array<{
+  key: Exclude<DeliverableSubFilter, 'all'>;
+  label: string;
+  color: string;
+}> = [
+  { key: 'pptx', label: 'PPT', color: KIND_COLOR.pptx },
+  { key: 'docx', label: 'Word', color: KIND_COLOR.docx },
+  { key: 'spreadsheet', label: 'Excel', color: KIND_COLOR.spreadsheet },
+  { key: 'pdf', label: 'PDF', color: KIND_COLOR.pdf },
+];
+
+function renderFilterControls(
+  modeHost: HTMLElement,
+  subHost: HTMLElement,
+  counts: FileCategoryCounts,
+  variant: 'sidebar' | 'home',
+): void {
+  const modeItems: Array<{
+    mode: FileFilterMode;
+    label: string;
+    count: number;
+    title: string;
+  }> = [
+    {
+      mode: 'deliverables',
+      label: variant === 'home' ? '交付成品' : '成品',
+      count: counts.deliverables,
+      title: '仅显示交付成品（PPTX / Word / Excel / PDF），自动隐藏 .py / .cmd / .md 等过程文件',
+    },
+    {
+      mode: 'media',
+      label: variant === 'home' ? '媒体 / 网页' : '媒体',
+      count: counts.media,
+      title: '显示图片 / SVG / HTML / 音视频 / ZIP',
+    },
+    {
+      mode: 'all',
+      label: variant === 'home' ? '全部文件' : '全部',
+      count: counts.all,
+      title: '显示本对话全部文件（含 .py / .cmd / .md 等过程文件）',
+    },
+  ];
+
+  modeHost.innerHTML = '';
+  for (const item of modeItems) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `fp-filter-chip ${fileFilterMode === item.mode ? 'active' : ''}${item.count === 0 && fileFilterMode !== item.mode ? ' is-empty' : ''}`;
+    btn.title = item.title;
+    btn.innerHTML = `<span>${item.label}</span><span class="fp-filter-chip-count">${item.count}</span>`;
+    btn.onclick = () => setFileFilterMode(item.mode, true);
+    modeHost.appendChild(btn);
+  }
+
+  if (fileFilterMode === 'deliverables') {
+    if (deliverableSubFilter !== 'all' && counts.byDeliverableType[deliverableSubFilter] === 0) {
+      deliverableSubFilter = 'all';
+    }
+    const present = DELIVERABLE_SUB_META.filter((m) => counts.byDeliverableType[m.key] > 0);
+    if (present.length >= 2) {
+      subHost.style.display = 'flex';
+      subHost.innerHTML = '';
+
+      const allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = `fp-subfilter-chip ${deliverableSubFilter === 'all' ? 'active' : ''}`;
+      allBtn.textContent = '全部成品';
+      allBtn.onclick = () => setDeliverableSubFilter('all');
+      subHost.appendChild(allBtn);
+
+      for (const m of present) {
+        const subBtn = document.createElement('button');
+        subBtn.type = 'button';
+        subBtn.className = `fp-subfilter-chip ${deliverableSubFilter === m.key ? 'active' : ''}`;
+        subBtn.innerHTML = `<span class="fp-subfilter-dot" style="background:${m.color}"></span><span>${m.label}</span><span class="fp-subfilter-num">${counts.byDeliverableType[m.key]}</span>`;
+        subBtn.onclick = () => setDeliverableSubFilter(m.key);
+        subHost.appendChild(subBtn);
+      }
+      return;
+    }
+  }
+
+  subHost.style.display = 'none';
+  subHost.innerHTML = '';
+}
+
 function renderSidebar(): void {
   if (!paneDomReady) return;
   elSidebar.classList.toggle('collapsed', !sidebarOpen);
   elSidebarBackdrop.classList.toggle('visible', sidebarOpen);
   elBtnSidebar.classList.toggle('active', sidebarOpen);
   elBtnAutoFollow.classList.toggle('active', autoFollowNew);
-  elGenCountPill.textContent = String(generatedFiles.length);
-  elBtnSidebarCount.textContent = String(generatedFiles.length);
+
+  const counts = summarizeFileCategories(generatedFiles);
+  renderFilterControls(elSidebarFilterBar, elSidebarSubFilterBar, counts, 'sidebar');
+
+  const scoped = getScopedFiles(generatedFiles);
+  const visible = filterConversationFiles(generatedFiles, fileFilterMode, deliverableSubFilter, filterQuery);
+  const hiddenCount = Math.max(0, counts.all - scoped.length);
+
+  elGenCountPill.textContent = String(scoped.length);
+  elBtnSidebarCount.textContent = String(scoped.length);
+  elBtnSidebar.title =
+    fileFilterMode === 'deliverables'
+      ? `切换本对话文件列表 (Ctrl+B) · 当前显示 ${scoped.length} 个交付成品${hiddenCount > 0 ? `（已隐藏 ${hiddenCount} 个过程/其他文件）` : ''}`
+      : `切换本对话文件列表 (Ctrl+B) · 当前显示 ${scoped.length} / ${counts.all} 个文件`;
+
+  if (elSidebarFilter) {
+    elSidebarFilter.placeholder =
+      fileFilterMode === 'deliverables'
+        ? '筛选交付成品...'
+        : fileFilterMode === 'media'
+          ? '筛选媒体/网页...'
+          : '筛选全部本对话文件...';
+  }
 
   const activePath = getActiveTab()?.path;
   elFileList.innerHTML = '';
@@ -268,21 +462,47 @@ function renderSidebar(): void {
     return;
   }
 
-  const q = filterQuery.trim().toLowerCase();
-  const visible = q
-    ? generatedFiles.filter((f) => f.name.toLowerCase().includes(q) || f.kind.toLowerCase().includes(q))
-    : generatedFiles;
-
   if (visible.length === 0) {
-    elFileList.innerHTML = `
-      <div style="padding:22px 12px;text-align:center;color:var(--fp-text-muted);font-size:12px;line-height:1.65">
-        ${
-          generatedFiles.length === 0
-            ? '当前对话尚未生成文件。<br/>本对话生成或修改的文件会实时出现在这里，绝不显示其他对话的文件。'
-            : '没有匹配的本对话文件'
-        }
-      </div>
-    `;
+    if (counts.all === 0) {
+      elFileList.innerHTML = `
+        <div class="fp-empty-filter-state">
+          <div class="fp-empty-filter-title">当前对话尚未生成文件</div>
+          <div class="fp-empty-filter-sub">本对话生成 PPTX、Word、Excel、PDF 等成品文件后会实时出现在这里。</div>
+        </div>
+      `;
+      return;
+    }
+
+    if (filterQuery.trim()) {
+      elFileList.innerHTML = `
+        <div class="fp-empty-filter-state">
+          <div class="fp-empty-filter-title">没有匹配的文件</div>
+          <div class="fp-empty-filter-sub">请尝试修改搜索关键词或切换上方筛选分类。</div>
+        </div>
+      `;
+      return;
+    }
+
+    const emptyWrap = document.createElement('div');
+    emptyWrap.className = 'fp-empty-filter-state';
+    if (fileFilterMode === 'deliverables') {
+      emptyWrap.innerHTML = `
+        <div class="fp-empty-filter-title">暂无交付成品文件</div>
+        <div class="fp-empty-filter-sub">默认仅展示 PPTX / Word / Excel / PDF。<br/>已自动隐藏 ${counts.all} 个过程/其他文件（.py / .cmd / .md 等）。</div>
+      `;
+    } else {
+      emptyWrap.innerHTML = `
+        <div class="fp-empty-filter-title">暂无媒体 / 网页文件</div>
+        <div class="fp-empty-filter-sub">当前对话共有 ${counts.all} 个其他类型文件。</div>
+      `;
+    }
+    const showAllBtn = document.createElement('button');
+    showAllBtn.type = 'button';
+    showAllBtn.className = 'fp-empty-filter-btn';
+    showAllBtn.textContent = `查看全部 ${counts.all} 个文件`;
+    showAllBtn.onclick = () => setFileFilterMode('all', true);
+    emptyWrap.appendChild(showAllBtn);
+    elFileList.appendChild(emptyWrap);
     return;
   }
 
@@ -311,6 +531,15 @@ function renderSidebar(): void {
       }
     };
     elFileList.appendChild(row);
+  }
+
+  if (fileFilterMode === 'deliverables' && !filterQuery.trim() && hiddenCount > 0) {
+    const hintBtn = document.createElement('button');
+    hintBtn.type = 'button';
+    hintBtn.className = 'fp-hidden-files-hint';
+    hintBtn.textContent = `已隐藏 ${hiddenCount} 个过程/其他文件 · 查看全部`;
+    hintBtn.onclick = () => setFileFilterMode('all', true);
+    elFileList.appendChild(hintBtn);
   }
 }
 
@@ -500,8 +729,17 @@ function renderStatusBar(): void {
   const scopeBadge = `<span class="fp-status-item" title="严格按对话隔离，不会显示其他对话文件">🔒 ${escapeHtml(shortConvTag(currentConvId))}</span>`;
 
   if (!tab) {
-    elStatusLeft.innerHTML = `${scopeBadge}<span class="fp-status-item">共 ${generatedFiles.length} 个本对话文件</span>`;
-    elStatusRight.innerHTML = `<span class="fp-status-item">仅限当前对话</span>`;
+    const counts = summarizeFileCategories(generatedFiles);
+    const scoped = getScopedFiles(generatedFiles);
+    const hiddenCount = Math.max(0, counts.all - scoped.length);
+    const summaryLabel =
+      fileFilterMode === 'deliverables'
+        ? `${scoped.length} 个交付成品${hiddenCount > 0 ? `（已隐藏 ${hiddenCount} 个过程文件）` : ''}`
+        : fileFilterMode === 'media'
+          ? `${scoped.length} 个媒体/网页（共 ${counts.all} 个文件）`
+          : `共 ${counts.all} 个本对话文件`;
+    elStatusLeft.innerHTML = `${scopeBadge}<span class="fp-status-item">${escapeHtml(summaryLabel)}</span>`;
+    elStatusRight.innerHTML = `<span class="fp-status-item">${fileFilterMode === 'deliverables' ? '仅看交付成品' : '仅限当前对话'}</span>`;
     return;
   }
 
@@ -562,22 +800,57 @@ function renderHomeView(): void {
     return;
   }
 
+  const counts = summarizeFileCategories(generatedFiles);
+  const scoped = getScopedFiles(generatedFiles);
+  const hiddenCount = Math.max(0, counts.all - scoped.length);
+  const subDesc =
+    fileFilterMode === 'deliverables'
+      ? '默认仅展示交付成品（PPTX / Word / Excel / PDF），已自动隐藏 .py / .cmd / .md 等过程文件。'
+      : fileFilterMode === 'media'
+        ? '当前展示本对话的图表、图片、SVG、HTML、音视频与压缩包文件。'
+        : '当前展示本对话的全部文件（含脚本、代码与 Markdown 过程文件）。';
+
   home.innerHTML = `
     <div class="fp-home-hero">
       <h1 class="fp-home-title">本对话文件预览</h1>
-      <p class="fp-home-sub">当前已绑定 <strong>${escapeHtml(shortConvTag(currentConvId))}</strong>。仅展示本对话中生成、修改或预览的文件，与其他对话完全隔离。</p>
+      <p class="fp-home-sub">当前已绑定 <strong>${escapeHtml(shortConvTag(currentConvId))}</strong> · ${subDesc}</p>
     </div>
   `;
 
-  if (generatedFiles.length > 0) {
+  if (counts.all > 0) {
+    const filterWrap = document.createElement('div');
+    filterWrap.className = 'fp-home-filters';
+    const homeModeBar = document.createElement('div');
+    homeModeBar.className = 'fp-filter-bar fp-filter-bar-home';
+    const homeSubBar = document.createElement('div');
+    homeSubBar.className = 'fp-subfilter-bar';
+    homeSubBar.style.display = 'none';
+    filterWrap.appendChild(homeModeBar);
+    filterWrap.appendChild(homeSubBar);
+    home.appendChild(filterWrap);
+    renderFilterControls(homeModeBar, homeSubBar, counts, 'home');
+  }
+
+  if (scoped.length > 0) {
     const secTitle = document.createElement('div');
-    secTitle.style.cssText = 'font-size:12px;font-weight:600;color:var(--fp-text);margin-bottom:10px;display:flex;align-items:center;gap:6px;';
-    secTitle.innerHTML = `<span>点击直接预览</span><span class="fp-count-pill">${generatedFiles.length}</span>`;
+    secTitle.style.cssText = 'font-size:12px;font-weight:600;color:var(--fp-text);margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;';
+    const leftHead = document.createElement('span');
+    leftHead.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
+    leftHead.innerHTML = `<span>${fileFilterMode === 'deliverables' ? '交付成品 · 点击直接预览' : '点击直接预览'}</span><span class="fp-count-pill">${scoped.length}</span>`;
+    secTitle.appendChild(leftHead);
+    if (fileFilterMode === 'deliverables' && hiddenCount > 0) {
+      const toggleAll = document.createElement('button');
+      toggleAll.type = 'button';
+      toggleAll.className = 'fp-inline-link-btn';
+      toggleAll.textContent = `已过滤 ${hiddenCount} 个过程/其他文件 · 查看全部`;
+      toggleAll.onclick = () => setFileFilterMode('all', true);
+      secTitle.appendChild(toggleAll);
+    }
     home.appendChild(secTitle);
 
     const grid = document.createElement('div');
     grid.className = 'fp-recent-list';
-    for (const gf of generatedFiles) {
+    for (const gf of scoped) {
       const card = document.createElement('button');
       card.className = 'fp-recent-card';
       card.title = gf.path;
@@ -592,29 +865,44 @@ function renderHomeView(): void {
       grid.appendChild(card);
     }
     home.appendChild(grid);
+  } else if (counts.all > 0) {
+    const emptyBox = document.createElement('div');
+    emptyBox.className = 'fp-dropzone-card';
+    emptyBox.style.cursor = 'default';
+    emptyBox.innerHTML = `
+      <div style="font-weight:600;font-size:14px;margin-bottom:6px">${fileFilterMode === 'deliverables' ? '当前对话暂无交付成品文件' : '当前分类下暂无文件'}</div>
+      <div style="font-size:12px;color:var(--fp-text-secondary);line-height:1.65;margin-bottom:12px">
+        ${
+          fileFilterMode === 'deliverables'
+            ? `已自动隐藏本对话中的 <strong>${counts.all}</strong> 个过程/其他文件（如 .py / .cmd / .md / 代码配置），<br/>当 AI 生成 PPTX、Word、Excel 或 PDF 成品文件后会自动出现在这里。`
+            : `本对话共有 ${counts.all} 个其他类型文件，可切换上方分类查看。`
+        }
+      </div>
+    `;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'fp-empty-filter-btn';
+    btn.textContent = `查看全部 ${counts.all} 个文件`;
+    btn.onclick = () => setFileFilterMode('all', true);
+    emptyBox.appendChild(btn);
+    home.appendChild(emptyBox);
   } else {
     const emptyBox = document.createElement('div');
     emptyBox.className = 'fp-dropzone-card';
     emptyBox.style.cursor = 'default';
     emptyBox.innerHTML = `
-      <div style="font-weight:600;font-size:14px;margin-bottom:6px">当前对话暂未生成文件</div>
+      <div style="font-weight:600;font-size:14px;margin-bottom:6px">当前对话暂未生成交付成品</div>
       <div style="font-size:12px;color:var(--fp-text-secondary);line-height:1.65">
-        在本对话中让 AI 生成报告、表格、PDF、图表、PPT、网页或代码后，<br/>
-        文件会自动出现在对话卡片与此处，一点即可预览，无需去文件夹翻找。
+        在本对话中让 AI 生成 PPTX、Word、Excel 或 PDF 等成品文件后，<br/>
+        会自动出现在此处，一点即可预览；过程脚本（.py / .cmd / .md）默认自动过滤。
       </div>
       <div class="fp-format-grid">
-        <span class="fp-format-pill">Markdown + 公式</span>
-        <span class="fp-format-pill">PDF</span>
+        <span class="fp-format-pill">PPTX 演示</span>
         <span class="fp-format-pill">Word (.docx)</span>
         <span class="fp-format-pill">Excel / CSV</span>
-        <span class="fp-format-pill">PPTX</span>
-        <span class="fp-format-pill">Jupyter</span>
+        <span class="fp-format-pill">PDF 报告</span>
         <span class="fp-format-pill">图片 / SVG</span>
-        <span class="fp-format-pill">JSON / YAML</span>
-        <span class="fp-format-pill">HTML</span>
-        <span class="fp-format-pill">音视频</span>
-        <span class="fp-format-pill">ZIP</span>
-        <span class="fp-format-pill">代码 / HEX</span>
+        <span class="fp-format-pill">HTML / ZIP</span>
       </div>
     `;
     home.appendChild(emptyBox);
@@ -890,10 +1178,13 @@ async function pollUpdatesOnce(): Promise<void> {
         page?: number;
         closedAt?: number;
       } | null;
+      preferences?: Partial<FilePreviewPreferences> | null;
     }>('app_poll_updates', pollArgs);
 
     // Ignore stale response if conversation switched mid-flight
     if (res.conversationId && res.conversationId !== currentConvId) return;
+
+    applyIncomingPreferences(res.preferences);
 
     // 1. Standalone window recalled cleanly
     if (bridge.isStandaloneWindow() && res.recallWindow) {
@@ -935,7 +1226,8 @@ async function pollUpdatesOnce(): Promise<void> {
     if (Array.isArray(res.generatedFiles)) {
       const prevSig = generatedFiles.map((f) => `${f.path}:${f.recordedAt}`).join('|');
       const nextSig = res.generatedFiles.map((f) => `${f.path}:${f.recordedAt}`).join('|');
-      const top = res.generatedFiles[0];
+      const scopedNext = getScopedFiles(res.generatedFiles);
+      const top = scopedNext[0];
       const topKey = top ? `${top.path}:${top.recordedAt}` : null;
 
       if (prevSig !== nextSig) {
@@ -954,9 +1246,9 @@ async function pollUpdatesOnce(): Promise<void> {
         ) {
           lastKnownTopGeneratedKey = topKey;
           await openConversationFile(top.path, { forceReload: true });
-          showToast(`本对话新文件：${top.name}`);
+          showToast(fileFilterMode === 'deliverables' ? `本对话新成品：${top.name}` : `本对话新文件：${top.name}`);
         } else if (lastKnownTopGeneratedKey === null) {
-          lastKnownTopGeneratedKey = topKey;
+          lastKnownTopGeneratedKey = topKey ?? '';
         }
       }
     }
@@ -1054,11 +1346,13 @@ function handleToolResult(sc: Record<string, unknown>): void {
   startPaneBackgroundLoops();
   loadingMessage = null;
 
+  if (sc.preferences && typeof sc.preferences === 'object') {
+    applyIncomingPreferences(sc.preferences as Partial<FilePreviewPreferences>);
+  }
+
   if (Array.isArray(sc.generatedFiles)) {
     generatedFiles = sc.generatedFiles as GeneratedFileRecord[];
-    if (generatedFiles[0]) {
-      lastKnownTopGeneratedKey = `${generatedFiles[0].path}:${generatedFiles[0].recordedAt}`;
-    }
+    syncLastKnownTopKey(generatedFiles);
   }
 
   const action = sc.action;
@@ -1131,7 +1425,13 @@ function bindPaneEvents(): void {
   elBtnAutoFollow.onclick = () => {
     autoFollowNew = !autoFollowNew;
     renderSidebar();
-    showToast(autoFollowNew ? '已开启：本对话生成新文件时自动预览' : '已关闭自动跟随');
+    showToast(
+      autoFollowNew
+        ? fileFilterMode === 'deliverables'
+          ? '已开启：生成新交付成品时自动预览'
+          : '已开启：本对话生成新文件时自动预览'
+        : '已关闭自动跟随',
+    );
   };
 
   elBtnClearGen.onclick = async () => {
@@ -1218,9 +1518,7 @@ async function loadSidecarInitialView(): Promise<void> {
       loadingMessage = null;
       if (Array.isArray(res.generatedFiles)) {
         generatedFiles = res.generatedFiles;
-        if (generatedFiles[0]) {
-          lastKnownTopGeneratedKey = `${generatedFiles[0].path}:${generatedFiles[0].recordedAt}`;
-        }
+        syncLastKnownTopKey(generatedFiles);
       }
       if (res.file) {
         const lineParam = Number(params.get('line'));
@@ -1245,11 +1543,11 @@ async function loadSidecarInitialView(): Promise<void> {
         page?: number;
         closedAt?: number;
       } | null;
+      preferences?: Partial<FilePreviewPreferences> | null;
     }>('app_poll_updates', { surface: 'pane' });
+    applyIncomingPreferences(poll.preferences);
     generatedFiles = Array.isArray(poll.generatedFiles) ? poll.generatedFiles : [];
-    if (generatedFiles[0]) {
-      lastKnownTopGeneratedKey = `${generatedFiles[0].path}:${generatedFiles[0].recordedAt}`;
-    }
+    syncLastKnownTopKey(generatedFiles);
 
     const st = poll.standaloneState;
     if (
@@ -1315,12 +1613,14 @@ async function bootstrap(): Promise<void> {
         const res = await bridge.callTool<{
           conversationId?: string | null;
           generatedFiles?: GeneratedFileRecord[];
+          preferences?: Partial<FilePreviewPreferences> | null;
         }>('app_poll_updates', { surface: 'pane' });
         handleToolResult({
           surface: 'pane',
           action: res.conversationId ? 'home' : 'unbound',
           conversationId: res.conversationId ?? null,
           generatedFiles: res.generatedFiles ?? [],
+          preferences: res.preferences ?? null,
         });
       } catch {
         surfaceMode = 'pane';

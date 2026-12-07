@@ -7,6 +7,7 @@ import {
   type McpUiHostContext,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod/v4';
+import type { FileFilterMode, FilePreviewPreferences } from '../server/file-filter.js';
 
 interface AntigravitySidecarGlobal {
   conversationId?: string;
@@ -191,7 +192,7 @@ export class McpAppBridge {
     }
 
     // 3. MCP App iframe mode
-    const app = new App({ name: 'File Preview Studio', version: '2.4.0' }, {});
+    const app = new App({ name: 'File Preview Studio', version: '2.7.0' }, {});
     this.app = app;
     this.mode = 'mcp';
 
@@ -699,6 +700,18 @@ export class McpAppBridge {
         windowId: payload.windowId ?? this.getStandaloneWindowId(),
         ...payload,
       });
+    } catch {
+      return null;
+    }
+  }
+
+  async saveFileFilterMode(fileFilterMode: FileFilterMode): Promise<FilePreviewPreferences | null> {
+    if (!this.connected) return null;
+    try {
+      if (this.mode === 'sidecar') {
+        return await this.postSidecarJson<FilePreviewPreferences>('/api/preferences', { fileFilterMode });
+      }
+      return await this.callTool<FilePreviewPreferences>('app_set_preferences', { fileFilterMode });
     } catch {
       return null;
     }

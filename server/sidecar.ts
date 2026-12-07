@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { readPreviewBinarySlice } from './emf-helper.js';
+import { normalizeFilterMode } from './file-filter.js';
 import { readFileSlice, resolveInputPath } from './file-utils.js';
 import {
   DEFAULT_BINARY_CHUNK,
@@ -337,6 +338,7 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
         paneAlive: false,
         standaloneState: null,
         recallWindow: false,
+        preferences: store.getPreferences(),
       });
     }
 
@@ -390,7 +392,24 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
             closedAt: st.closedAt,
           }
         : null,
+      preferences: store.getPreferences(),
     });
+  }
+
+  if (pathname === '/api/preferences') {
+    if (req.method === 'GET') {
+      return sendJson(res, 200, store.getPreferences());
+    }
+    if (req.method === 'POST') {
+      if (!validatePostToken(req, url)) {
+        return sendJson(res, 401, { error: 'unauthorized' });
+      }
+      const body = await readJsonBody(req);
+      const saved = store.setPreferences({
+        fileFilterMode: normalizeFilterMode(body.fileFilterMode),
+      });
+      return sendJson(res, 200, saved);
+    }
   }
 
   if (pathname === '/api/clear') {

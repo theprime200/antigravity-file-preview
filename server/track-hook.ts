@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
+import { isTransientTempFile } from './file-filter.js';
 import { ConversationStore } from './session-store.js';
 import { resolveAppDataRoot } from './transcript-scanner.js';
 
@@ -51,7 +52,7 @@ function scanRecentFiles(
         walk(join(dir, d.name), depth + 1);
       } else {
         const ext = extname(d.name).toLowerCase();
-        if (IGNORE_EXTS.has(ext)) continue;
+        if (IGNORE_EXTS.has(ext) || isTransientTempFile(d.name)) continue;
         const full = join(dir, d.name);
         try {
           const st = statSync(full);
@@ -127,7 +128,7 @@ async function main() {
       const abs = resolve(String(payload?.cwd || process.cwd()), directPath.trim());
       // Allow this conversation's artifact files, but skip internal .system_generated logs
       const isInternalSystem = /[\\/]\.system_generated[\\/]/i.test(abs) || /[\\/]\.gemini[\\/]config[\\/]/i.test(abs);
-      if (!isInternalSystem) {
+      if (!isInternalSystem && !isTransientTempFile(basename(abs))) {
         const action = toolName.includes('edit') || toolName.includes('replace') ? 'updated' : 'created';
         store.recordFiles(conversationId, [abs], { action, toolName });
       }

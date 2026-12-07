@@ -434,6 +434,188 @@ html, body {
   gap: 6px;
 }
 
+.fp-filter-bar {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  background: var(--fp-bg);
+  border: 1px solid var(--fp-border-subtle);
+  border-radius: var(--fp-radius-sm);
+  padding: 2px;
+}
+.fp-filter-bar-home {
+  display: inline-flex;
+  grid-template-columns: none;
+  gap: 4px;
+  padding: 3px;
+}
+.fp-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 23px;
+  padding: 0 6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--fp-text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+.fp-filter-bar-home .fp-filter-chip {
+  height: 27px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+.fp-filter-chip:hover {
+  background: var(--fp-elevated);
+  color: var(--fp-text);
+}
+.fp-filter-chip.is-empty {
+  opacity: 0.58;
+}
+.fp-filter-chip.active {
+  background: var(--fp-accent-soft);
+  color: var(--fp-accent);
+  font-weight: 600;
+  opacity: 1;
+}
+.fp-filter-chip-count {
+  font-size: 10px;
+  opacity: 0.82;
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-subfilter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.fp-subfilter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 99px;
+  border: 1px solid var(--fp-border);
+  background: var(--fp-bg);
+  color: var(--fp-text-secondary);
+  font-size: 10.5px;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.fp-subfilter-chip:hover {
+  border-color: var(--fp-accent);
+  color: var(--fp-text);
+}
+.fp-subfilter-chip.active {
+  background: var(--fp-accent-soft);
+  border-color: color-mix(in srgb, var(--fp-accent) 40%, transparent);
+  color: var(--fp-accent);
+  font-weight: 600;
+}
+.fp-subfilter-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.fp-subfilter-num {
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+.fp-home-filters {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.fp-empty-filter-state {
+  padding: 20px 12px;
+  text-align: center;
+  color: var(--fp-text-muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.fp-empty-filter-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fp-text-secondary);
+}
+.fp-empty-filter-sub {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--fp-text-muted);
+}
+.fp-empty-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 27px;
+  padding: 0 12px;
+  border-radius: var(--fp-radius-sm);
+  border: 1px solid var(--fp-border);
+  background: var(--fp-bg);
+  color: var(--fp-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.fp-empty-filter-btn:hover {
+  border-color: var(--fp-accent);
+  color: var(--fp-accent);
+  background: var(--fp-accent-soft);
+}
+.fp-hidden-files-hint {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 7px 8px;
+  border: 1px dashed var(--fp-border);
+  border-radius: var(--fp-radius-sm);
+  background: transparent;
+  color: var(--fp-text-muted);
+  font-size: 11px;
+  font-family: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.fp-hidden-files-hint:hover {
+  border-color: var(--fp-accent);
+  color: var(--fp-accent);
+  background: var(--fp-accent-soft);
+}
+.fp-inline-link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--fp-text-muted);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.fp-inline-link-btn:hover {
+  color: var(--fp-accent);
+  text-decoration: underline;
+}
+
 .fp-sidebar-search {
   display: flex;
   align-items: center;

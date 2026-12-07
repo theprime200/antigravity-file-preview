@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { isTransientTempFile } from './file-filter.js';
 import { detectFileKind, resolveInputPath } from './file-utils.js';
 import type { GeneratedFileRecord } from './session-types.js';
 
@@ -67,6 +68,7 @@ function unwrapJsonString(val: unknown): string {
 }
 
 function shouldSkipDiscoveredPath(absPath: string, conversationId: string): boolean {
+  if (isTransientTempFile(basename(absPath))) return true;
   const lower = absPath.replace(/\\/g, '/').toLowerCase();
   if (lower.includes('/.system_generated/')) return true;
   if (lower.includes('/.user_uploaded/')) return true;
@@ -138,7 +140,7 @@ export function scanConversationTranscript(
     if (existsSync(brainDir) && statSync(brainDir).isDirectory()) {
       for (const d of readdirSync(brainDir, { withFileTypes: true })) {
         if (d.name.startsWith('.') || !d.isFile()) continue;
-        if (d.name.endsWith('.metadata.json') || d.name.endsWith('.resolved')) continue;
+        if (d.name.endsWith('.metadata.json') || d.name.endsWith('.resolved') || isTransientTempFile(d.name)) continue;
         const full = join(brainDir, d.name);
         try {
           const fst = statSync(full);

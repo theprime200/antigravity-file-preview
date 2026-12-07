@@ -8,6 +8,12 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
+import {
+  DEFAULT_FILE_FILTER_MODE,
+  isTransientTempFile,
+  normalizeFilterMode,
+  type FilePreviewPreferences,
+} from './file-filter.js';
 import { detectFileKind } from './file-utils.js';
 import type { GeneratedFileRecord, PaneCommand } from './session-types.js';
 import { scanConversationTranscript } from './transcript-scanner.js';
@@ -35,14 +41,46 @@ interface StoredConvDoc {
 export class ConversationStore {
   private readonly convDir: string;
   private readonly cmdDir: string;
+  private readonly prefsPath: string;
   private readonly paneHeartbeats = new Map<string, number>();
 
   constructor(private readonly dataDir: string) {
     this.convDir = join(dataDir, 'conversations');
     this.cmdDir = join(dataDir, 'commands');
+    this.prefsPath = join(dataDir, 'preferences.json');
     mkdirSync(this.convDir, { recursive: true });
     mkdirSync(this.cmdDir, { recursive: true });
     this.cleanupLegacyGlobalFiles();
+  }
+
+  getPreferences(): FilePreviewPreferences {
+    try {
+      if (existsSync(this.prefsPath)) {
+        const parsed = JSON.parse(readFileSync(this.prefsPath, 'utf8'));
+        return {
+          fileFilterMode: normalizeFilterMode(parsed?.fileFilterMode),
+        };
+      }
+    } catch {
+      // fall back to defaults
+    }
+    return { fileFilterMode: DEFAULT_FILE_FILTER_MODE };
+  }
+
+  setPreferences(partial: Partial<FilePreviewPreferences>): FilePreviewPreferences {
+    const current = this.getPreferences();
+    const next: FilePreviewPreferences = {
+      fileFilterMode:
+        partial.fileFilterMode !== undefined
+          ? normalizeFilterMode(partial.fileFilterMode)
+          : current.fileFilterMode,
+    };
+    try {
+      writeFileSync(this.prefsPath, JSON.stringify(next, null, 2), 'utf8');
+    } catch {
+      // best effort
+    }
+    return next;
   }
 
   private cleanupLegacyGlobalFiles(): void {
@@ -159,12 +197,14 @@ export class ConversationStore {
     // 1. Transcript-discovered files (strictly from brain/<conversationId>/...)
     const fromTranscript = scanConversationTranscript(conversationId, { clearedAt });
     for (const r of fromTranscript) {
+      if (isTransientTempFile(r.name)) continue;
       merged.set(normalizePathKey(r.path), r);
     }
 
     // 2. Explicit real-time tracked records (hook + file_cards + preview_file)
     for (const r of doc.files) {
       if (!r?.path) continue;
+      if (isTransientTempFile(r.name || basename(r.path))) continue;
       if (r.recordedAt < clearedAt) continue;
       try {
         if (!existsSync(r.path)) continue;
@@ -221,6 +261,7 @@ export class ConversationStore {
     for (const rawPath of paths) {
       try {
         const abs = resolve(rawPath);
+        if (isTransientTempFile(basename(abs))) continue;
         if (!existsSync(abs)) continue;
         const st = statSync(abs);
         if (!st.isFile()) continue;
