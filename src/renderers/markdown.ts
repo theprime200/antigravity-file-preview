@@ -1,6 +1,12 @@
 import katex from 'katex';
 import { Marked } from 'marked';
 import { escapeHtml, highlightCode, sanitizeHtml } from '../utils.js';
+import {
+  captureTextAnchor,
+  computeRestoredScrollTop,
+  scheduleScrollRestore,
+  type TabViewState,
+} from '../view-state.js';
 
 export interface TocHeading {
   level: number;
@@ -111,14 +117,17 @@ export function mountMarkdownView(
   options: {
     mode: 'rendered' | 'source' | 'split';
     showToc: boolean;
+    initialState?: TabViewState;
     onModeChange: (mode: 'rendered' | 'source' | 'split') => void;
     onToggleToc: () => void;
     onOpenLink: (url: string) => void;
     renderSourceInto: (el: HTMLElement) => void;
     resolveImage?: (relSrc: string) => Promise<string | null>;
   },
-): void {
+): { getViewState: () => TabViewState; destroy: () => void } {
   const { html, headings } = renderMarkdownContent(markdownText);
+  let destroyed = false;
+  const cancels: Array<() => void> = [];
 
   // Subbar controls
   subbar.innerHTML = '';
@@ -153,7 +162,35 @@ export function mountMarkdownView(
     srcWrap.className = 'fp-scroll-area';
     container.appendChild(srcWrap);
     options.renderSourceInto(srcWrap);
-    return;
+    if (options.initialState && ((options.initialState.scrollTop ?? 0) > 0 || (options.initialState.scrollLeft ?? 0) > 0)) {
+      const st = options.initialState;
+      cancels.push(
+        scheduleScrollRestore(
+          srcWrap,
+          () => {
+            const maxT = Math.max(0, srcWrap.scrollHeight - srcWrap.clientHeight);
+            srcWrap.scrollTop = Math.min(maxT, st.scrollTop ?? 0);
+            srcWrap.scrollLeft = st.scrollLeft ?? 0;
+          },
+          () => destroyed,
+          [60],
+        ),
+      );
+    }
+    return {
+      getViewState: () => {
+        const maxT = Math.max(0, srcWrap.scrollHeight - srcWrap.clientHeight);
+        return {
+          scrollTop: srcWrap.scrollTop,
+          scrollLeft: srcWrap.scrollLeft,
+          scrollRatio: maxT > 0 ? srcWrap.scrollTop / maxT : 0,
+        };
+      },
+      destroy: () => {
+        destroyed = true;
+        for (const c of cancels) c();
+      },
+    };
   }
 
   const layout = document.createElement('div');
@@ -226,17 +263,81 @@ export function mountMarkdownView(
     return scroll;
   };
 
+  let primaryScroll: HTMLElement;
+  let primaryRoot: HTMLElement;
+  let secondaryScroll: HTMLElement | null = null;
+
   if (options.mode === 'split') {
     const split = document.createElement('div');
     split.className = 'fp-md-split';
     const left = document.createElement('div');
     options.renderSourceInto(left);
+    const rightScroll = buildRenderedScroll();
     split.appendChild(left);
-    split.appendChild(buildRenderedScroll());
+    split.appendChild(rightScroll);
     layout.appendChild(split);
+    primaryScroll = rightScroll;
+    primaryRoot = rightScroll.querySelector<HTMLElement>('.fp-prose') ?? rightScroll;
+    secondaryScroll = left;
   } else {
-    layout.appendChild(buildRenderedScroll());
+    const renderedScroll = buildRenderedScroll();
+    layout.appendChild(renderedScroll);
+    primaryScroll = renderedScroll;
+    primaryRoot = renderedScroll.querySelector<HTMLElement>('.fp-prose') ?? renderedScroll;
   }
 
   container.appendChild(layout);
+
+  if (options.initialState) {
+    const st = options.initialState;
+    if ((st.scrollTop ?? 0) > 0 || (st.scrollLeft ?? 0) > 0 || Boolean(st.anchorText)) {
+      cancels.push(
+        scheduleScrollRestore(
+          primaryScroll,
+          () => {
+            primaryScroll.scrollTop = computeRestoredScrollTop(primaryScroll, primaryRoot, st);
+            primaryScroll.scrollLeft = st.scrollLeft ?? 0;
+          },
+          () => destroyed,
+          [80, 260],
+        ),
+      );
+    }
+    if (secondaryScroll && ((st.secondaryScrollTop ?? 0) > 0 || (st.secondaryScrollLeft ?? 0) > 0)) {
+      const sec = secondaryScroll;
+      cancels.push(
+        scheduleScrollRestore(
+          sec,
+          () => {
+            sec.scrollTop = st.secondaryScrollTop ?? 0;
+            sec.scrollLeft = st.secondaryScrollLeft ?? 0;
+          },
+          () => destroyed,
+          [80],
+        ),
+      );
+    }
+  }
+
+  return {
+    getViewState: () => {
+      const maxT = Math.max(0, primaryScroll.scrollHeight - primaryScroll.clientHeight);
+      return {
+        scrollTop: primaryScroll.scrollTop,
+        scrollLeft: primaryScroll.scrollLeft,
+        scrollRatio: maxT > 0 ? primaryScroll.scrollTop / maxT : 0,
+        ...(secondaryScroll
+          ? {
+              secondaryScrollTop: secondaryScroll.scrollTop,
+              secondaryScrollLeft: secondaryScroll.scrollLeft,
+            }
+          : {}),
+        ...captureTextAnchor(primaryScroll, primaryRoot),
+      };
+    },
+    destroy: () => {
+      destroyed = true;
+      for (const c of cancels) c();
+    },
+  };
 }

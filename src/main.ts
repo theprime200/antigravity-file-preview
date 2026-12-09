@@ -24,6 +24,7 @@ import {
   KIND_COLOR,
   KIND_LABEL,
 } from './utils.js';
+import type { TabViewState } from './view-state.js';
 
 const bridge = new McpAppBridge();
 const rootEl = document.getElementById('app')!;
@@ -51,6 +52,11 @@ let lastLoadedUrlFile: string | null = null;
 
 let activeViewCleanup: (() => void) | null = null;
 let activeFocusFind: (() => void) | null = null;
+let activeGetViewState: (() => TabViewState | undefined) | null = null;
+let activeRenderedTabId: string | null = null;
+const savedViewStatesByPath = new Map<string, TabViewState>();
+let openRequestSeq = 0;
+let refreshingPath: string | null = null;
 let selectionAsk: SelectionAskController | null = null;
 let sideQa: SideQaPanelController | null = null;
 let sideQaMeta = { open: false, pending: false, count: 0 };
@@ -179,12 +185,52 @@ function applyIncomingPreferences(prefs?: Partial<FilePreviewPreferences> | null
   }
 }
 
+function normalizePathKey(p: string): string {
+  return p.trim().toLowerCase();
+}
+
+function captureActiveTabViewState(): TabViewState | undefined {
+  if (!activeRenderedTabId) return undefined;
+  const tab = tabs.find((t) => t.id === activeRenderedTabId);
+  if (!tab) return undefined;
+  let captured: TabViewState | undefined;
+  if (activeGetViewState) {
+    try {
+      captured = activeGetViewState();
+    } catch {
+      // fallback below
+    }
+  }
+  if (!captured && elContentHost) {
+    const sc = elContentHost.querySelector<HTMLElement>('.fp-scroll-area');
+    if (sc) {
+      const maxT = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      captured = {
+        ...(tab.viewState ?? {}),
+        scrollTop: sc.scrollTop,
+        scrollLeft: sc.scrollLeft,
+        scrollRatio: maxT > 0 ? sc.scrollTop / maxT : 0,
+      };
+    }
+  }
+  if (captured) {
+    tab.viewState = captured;
+    savedViewStatesByPath.set(normalizePathKey(tab.path), captured);
+  }
+  return tab.viewState;
+}
+
 function resetConversationState(nextConvId: string | null): void {
   for (const t of tabs) {
     if (t.blobUrl) URL.revokeObjectURL(t.blobUrl);
   }
   tabs = [];
   activeTabId = null;
+  activeRenderedTabId = null;
+  activeGetViewState = null;
+  savedViewStatesByPath.clear();
+  refreshingPath = null;
+  openRequestSeq++;
   generatedFiles = [];
   filterQuery = '';
   deliverableSubFilter = 'all';
@@ -571,6 +617,9 @@ function renderTabs(): void {
 }
 
 function closeTab(id: string): void {
+  if (id === activeRenderedTabId) {
+    captureActiveTabViewState();
+  }
   const idx = tabs.findIndex((t) => t.id === id);
   if (idx < 0) return;
   const [removed] = tabs.splice(idx, 1);
@@ -656,11 +705,15 @@ function renderToolbar(): void {
     };
     elToolbarActions.appendChild(watchBtn);
 
+    const isRefreshingThis =
+      refreshingPath !== null && normalizePathKey(refreshingPath) === normalizePathKey(tab.path);
     const refreshBtn = document.createElement('button');
-    refreshBtn.className = 'fp-icon-btn';
-    refreshBtn.title = '刷新当前文件 (Ctrl+R)';
-    refreshBtn.textContent = '刷新';
-    refreshBtn.onclick = () => void openConversationFile(tab.path, { forceReload: true });
+    refreshBtn.className = `fp-icon-btn ${isRefreshingThis ? 'active' : ''}`;
+    refreshBtn.disabled = isRefreshingThis;
+    refreshBtn.title = '刷新当前文件并保持阅读位置 (Ctrl+R)';
+    refreshBtn.textContent = isRefreshingThis ? '刷新中...' : '刷新';
+    refreshBtn.onclick = () =>
+      void openConversationFile(tab.path, { forceReload: true, manualRefresh: true });
     elToolbarActions.appendChild(refreshBtn);
   }
 
@@ -767,6 +820,7 @@ function renderStatusBar(): void {
 // ---------- Main Viewport ----------
 
 function cleanupActiveView(): void {
+  captureActiveTabViewState();
   selectionAsk?.dismissAll();
   if (activeViewCleanup) {
     try {
@@ -777,6 +831,8 @@ function cleanupActiveView(): void {
     activeViewCleanup = null;
   }
   activeFocusFind = null;
+  activeGetViewState = null;
+  activeRenderedTabId = null;
 }
 
 function renderHomeView(): void {
@@ -961,6 +1017,8 @@ async function renderViewport(): Promise<void> {
     });
     activeViewCleanup = res.cleanup ?? null;
     activeFocusFind = res.focusFind ?? null;
+    activeGetViewState = res.getViewState ?? null;
+    activeRenderedTabId = tab.id;
   } catch (err) {
     elSubbar.style.display = 'none';
     elContentHost.innerHTML = `<div class="fp-center-state" style="color:var(--fp-danger)"><div>预览渲染失败</div><div style="font-size:12px">${escapeHtml(err instanceof Error ? err.message : String(err))}</div></div>`;
@@ -979,6 +1037,19 @@ function syncWindowTitle(): void {
 }
 
 function detectCurrentPageForPopout(): number | undefined {
+  if (activeGetViewState) {
+    try {
+      const st = activeGetViewState();
+      if (st?.pptx && Number.isFinite(st.pptx.slideIndex)) {
+        return st.pptx.slideIndex + 1;
+      }
+      if (st?.pdf && Number.isFinite(st.pdf.page) && st.pdf.page > 0) {
+        return st.pdf.page;
+      }
+    } catch {
+      // fallback to DOM query
+    }
+  }
   const pptxActive = elContentHost?.querySelector<HTMLElement>('.fp-pptx-active-card[data-slide]');
   if (pptxActive?.dataset.slide) {
     const n = Number(pptxActive.dataset.slide);
@@ -1048,17 +1119,25 @@ async function renderAll(): Promise<void> {
 
 // ---------- Data Actions ----------
 
-function upsertTabFromPayload(payload: FilePreviewPayload): RenderableTab {
-  const existing = tabs.find((t) => t.path === payload.path);
+function upsertTabFromPayload(
+  payload: FilePreviewPayload,
+  prefetchedBytes?: Uint8Array,
+): RenderableTab {
+  const key = normalizePathKey(payload.path);
+  const existing = tabs.find((t) => normalizePathKey(t.path) === key);
   if (existing) {
     if (existing.blobUrl) {
       URL.revokeObjectURL(existing.blobUrl);
       existing.blobUrl = undefined;
     }
+    existing.path = payload.path;
     existing.name = payload.name;
     existing.kind = payload.kind;
     existing.payload = payload;
-    existing.rawBytes = undefined;
+    existing.rawBytes = prefetchedBytes;
+    if (!existing.viewState) {
+      existing.viewState = savedViewStatesByPath.get(key);
+    }
     if (payload.initialMode === 'source') {
       existing.mdMode = 'source';
       existing.treeMode = 'source';
@@ -1077,60 +1156,146 @@ function upsertTabFromPayload(payload: FilePreviewPayload): RenderableTab {
     name: payload.name,
     kind: payload.kind,
     payload,
+    rawBytes: prefetchedBytes,
     mdMode: payload.initialMode === 'source' ? 'source' : 'rendered',
     treeMode: payload.initialMode === 'source' ? 'source' : 'tree',
     htmlMode: payload.initialMode === 'source' ? 'source' : 'rendered',
     svgSource: payload.initialMode === 'source',
     forceHex: payload.initialMode === 'hex',
     showToc: false,
+    viewState: savedViewStatesByPath.get(key),
   };
   tabs.push(tab);
   activeTabId = tab.id;
   return tab;
 }
 
+const BINARY_STREAM_KINDS = new Set(['pdf', 'docx', 'pptx', 'image', 'audio', 'video']);
+
 async function openConversationFile(
   filePath: string,
-  options?: { forceReload?: boolean; page?: number },
+  options?: { forceReload?: boolean; page?: number; manualRefresh?: boolean },
 ): Promise<void> {
   const trimmed = filePath.trim();
   if (!trimmed || !currentConvId) return;
 
-  if (!options?.forceReload) {
-    const existing = tabs.find((t) => t.path === trimmed);
-    if (existing) {
-      activeTabId = existing.id;
-      await renderAll();
-      return;
-    }
+  const targetKey = normalizePathKey(trimmed);
+  const existingTab = tabs.find((t) => normalizePathKey(t.path) === targetKey);
+
+  if (!options?.forceReload && existingTab) {
+    activeTabId = existingTab.id;
+    await renderAll();
+    return;
   }
 
   if (!bridge.canCallServerTools()) return;
 
-  loadingMessage = `正在加载 ${trimmed.split(/[\\/]/).pop() || trimmed}...`;
-  await renderViewport();
+  const activeTab = getActiveTab();
+  const isReloadingActiveTab = Boolean(
+    options?.forceReload &&
+      activeTab &&
+      normalizePathKey(activeTab.path) === targetKey &&
+      !loadingMessage,
+  );
+
+  // Snapshot live position BEFORE starting network I/O
+  const preState = isReloadingActiveTab
+    ? captureActiveTabViewState()
+    : (existingTab?.viewState ?? savedViewStatesByPath.get(targetKey));
+
+  const reqId = ++openRequestSeq;
+
+  if (isReloadingActiveTab) {
+    // Seamless zero-flash reload: keep the current document visible while fetching updated file
+    refreshingPath = trimmed;
+    renderToolbar();
+  } else {
+    loadingMessage = `正在加载 ${trimmed.split(/[\\/]/).pop() || trimmed}...`;
+    await renderViewport();
+  }
+
   try {
+    const inspectArgs: Record<string, unknown> = {
+      filePath: trimmed,
+      ...(options?.page && options.page > 0 ? { page: options.page } : {}),
+    };
+    if (preState?.spreadsheet?.sheet) {
+      inspectArgs.sheet = preState.spreadsheet.sheet;
+    }
+
     const res = await bridge.callTool<{
       file?: FilePreviewPayload;
       generatedFiles?: GeneratedFileRecord[];
-    }>('app_inspect_file', {
-      filePath: trimmed,
-      ...(options?.page && options.page > 0 ? { page: options.page } : {}),
-    });
+    }>('app_inspect_file', inspectArgs);
+
+    if (reqId !== openRequestSeq) return;
+
+    if (Array.isArray(res.generatedFiles)) generatedFiles = res.generatedFiles;
+    if (!res.file) {
+      loadingMessage = null;
+      if (isReloadingActiveTab) {
+        refreshingPath = null;
+        renderToolbar();
+      }
+      return;
+    }
+
+    // For seamless active-tab refresh of binary formats (DOCX/PPTX/PDF/Image),
+    // pre-stream the updated bytes in the background BEFORE tearing down the old DOM!
+    let prefetchedBytes: Uint8Array | undefined;
+    if (
+      isReloadingActiveTab &&
+      !res.file.base64 &&
+      res.file.needsFetch &&
+      BINARY_STREAM_KINDS.has(res.file.kind)
+    ) {
+      prefetchedBytes = await bridge.fetchBinaryBytes(
+        res.file.path,
+        res.file.size,
+        res.file.chunkSize ?? 450 * 1024,
+      );
+      if (reqId !== openRequestSeq) return;
+    }
+
+    // Re-capture right before DOM swap in case the user scrolled while fetching in background!
+    const latestState = isReloadingActiveTab ? (captureActiveTabViewState() ?? preState) : preState;
 
     loadingMessage = null;
-    if (Array.isArray(res.generatedFiles)) generatedFiles = res.generatedFiles;
-    if (res.file) {
-      if (options?.page && options.page > 0) {
-        res.file.initialPage = options.page;
-      }
-      upsertTabFromPayload(res.file);
-      await renderAll();
+    if (isReloadingActiveTab) refreshingPath = null;
+
+    if (options?.page && options.page > 0) {
+      res.file.initialPage = options.page;
+    }
+
+    const tab = upsertTabFromPayload(res.file, prefetchedBytes);
+    if (latestState) {
+      tab.viewState = latestState;
+      savedViewStatesByPath.set(normalizePathKey(tab.path), latestState);
+    }
+
+    await renderAll();
+
+    if (options?.manualRefresh && isReloadingActiveTab) {
+      const posHint = latestState?.pptx
+        ? `（保持第 ${latestState.pptx.slideIndex + 1} 页）`
+        : latestState?.pdf
+          ? `（保持第 ${latestState.pdf.page} 页）`
+          : latestState?.spreadsheet?.sheet
+            ? `（保持工作表 ${latestState.spreadsheet.sheet}）`
+            : '（已保持当前阅读位置）';
+      showToast(`已刷新 ${tab.name}${posHint}`);
     }
   } catch (err) {
+    if (reqId !== openRequestSeq) return;
     loadingMessage = null;
+    if (isReloadingActiveTab) {
+      refreshingPath = null;
+      renderToolbar();
+    }
     showToast(err instanceof Error ? err.message : '无法打开文件');
-    await renderViewport();
+    if (!isReloadingActiveTab) {
+      await renderViewport();
+    }
   }
 }
 
@@ -1285,6 +1450,9 @@ function startPaneBackgroundLoops(): void {
     }
     const tab = getActiveTab();
     if (!tab) return;
+    if (refreshingPath && normalizePathKey(refreshingPath) === normalizePathKey(tab.path)) {
+      return;
+    }
     try {
       const st = await bridge.callTool<{ exists: boolean; mtimeMs?: number; size?: number }>(
         'app_stat_file',
@@ -1296,7 +1464,7 @@ function startPaneBackgroundLoops(): void {
         (Math.abs(st.mtimeMs - tab.payload.mtimeMs) > 50 || st.size !== tab.payload.size)
       ) {
         await openConversationFile(tab.path, { forceReload: true });
-        showToast('本对话文件已更新，已自动刷新');
+        showToast('文件已更新，已无缝刷新并保持当前位置');
       }
     } catch {
       // ignore transient error
@@ -1474,7 +1642,7 @@ function bindPaneEvents(): void {
       const tab = getActiveTab();
       if (tab) {
         e.preventDefault();
-        void openConversationFile(tab.path, { forceReload: true });
+        void openConversationFile(tab.path, { forceReload: true, manualRefresh: true });
       }
     }
   });

@@ -1,9 +1,16 @@
 import { renderAsync } from 'docx-preview';
 import { copyToClipboard, escapeHtml } from '../utils.js';
+import {
+  captureTextAnchor,
+  computeRestoredScrollTop,
+  scheduleScrollRestore,
+  type DocxViewState,
+} from '../view-state.js';
 import { mountDocxView } from './office.js';
 
 export interface DocxPreviewOptions {
   fileName: string;
+  initialState?: DocxViewState;
   onLoadFallbackHtml?: () => Promise<{ html: string; warnings: string[] }>;
   onOpenLink?: (url: string) => void;
   onToast?: (msg: string) => void;
@@ -11,6 +18,7 @@ export interface DocxPreviewOptions {
 
 export interface DocxMountCleanup {
   destroy: () => void;
+  getViewState: () => DocxViewState;
 }
 
 /**
@@ -26,11 +34,14 @@ export async function mountDocxPreview(
   options: DocxPreviewOptions,
 ): Promise<DocxMountCleanup> {
   let destroyed = false;
-  let mode: 'native' | 'text' = 'native';
-  let fitWidth = true;
-  let manualScale = 1.0;
+  let mode: 'native' | 'text' = options.initialState?.mode === 'text' ? 'text' : 'native';
+  let fitWidth = options.initialState?.fitWidth ?? true;
+  let manualScale = options.initialState?.manualScale ?? 1.0;
   let resizeObserver: ResizeObserver | null = null;
   let innerObserver: ResizeObserver | null = null;
+  let cancelPendingRestore: (() => void) | null = null;
+  let activeScrollArea: HTMLElement | null = null;
+  let activeContentRoot: HTMLElement | null = null;
   let fallbackCache: { html: string; warnings: string[] } | null = null;
 
   const disconnectObservers = () => {
@@ -38,10 +49,45 @@ export async function mountDocxPreview(
     resizeObserver = null;
     innerObserver?.disconnect();
     innerObserver = null;
+    cancelPendingRestore?.();
+    cancelPendingRestore = null;
   };
 
-  const renderFallbackTextMode = async (reasonBanner?: string) => {
+  const captureCurrentState = (): DocxViewState => {
+    if (!activeScrollArea) {
+      return {
+        mode,
+        fitWidth,
+        manualScale,
+        scrollTop: options.initialState?.scrollTop ?? 0,
+        scrollLeft: options.initialState?.scrollLeft ?? 0,
+        scrollRatio: options.initialState?.scrollRatio ?? 0,
+        anchorText: options.initialState?.anchorText,
+        anchorViewportOffset: options.initialState?.anchorViewportOffset,
+      };
+    }
+    const maxScroll = Math.max(0, activeScrollArea.scrollHeight - activeScrollArea.clientHeight);
+    const scrollTop = activeScrollArea.scrollTop;
+    const scrollLeft = activeScrollArea.scrollLeft;
+    const scrollRatio = maxScroll > 0 ? scrollTop / maxScroll : 0;
+    const anchor = activeContentRoot
+      ? captureTextAnchor(activeScrollArea, activeContentRoot)
+      : {};
+    return {
+      mode,
+      fitWidth,
+      manualScale,
+      scrollTop,
+      scrollLeft,
+      scrollRatio,
+      ...anchor,
+    };
+  };
+
+  const renderFallbackTextMode = async (reasonBanner?: string, restore?: DocxViewState) => {
     disconnectObservers();
+    activeScrollArea = null;
+    activeContentRoot = null;
     mode = 'text';
     container.innerHTML = `<div class="fp-center-state"><div>正在切换到兼容文本视图...</div></div>`;
     subbar.innerHTML = '';
@@ -60,12 +106,30 @@ export async function mountDocxPreview(
         ? [reasonBanner, ...fallbackCache.warnings]
         : fallbackCache.warnings;
       mountDocxView(container, subbar, fallbackCache.html, warnings, options.onOpenLink);
+      activeScrollArea = container.querySelector<HTMLElement>('.fp-scroll-area');
+      activeContentRoot = container.querySelector<HTMLElement>('.fp-prose');
+
+      if (restore && activeScrollArea && activeContentRoot) {
+        const sc = activeScrollArea;
+        const root = activeContentRoot;
+        cancelPendingRestore = scheduleScrollRestore(
+          sc,
+          () => {
+            sc.scrollTop = computeRestoredScrollTop(sc, root, restore);
+            sc.scrollLeft = restore.scrollLeft || 0;
+          },
+          () => destroyed || mode !== 'text',
+        );
+      }
 
       // Add a button to switch back to native Word layout
       const nativeBtn = document.createElement('button');
       nativeBtn.className = 'fp-icon-btn';
       nativeBtn.textContent = '切回 Word 排版';
-      nativeBtn.onclick = () => void renderNativeWordMode();
+      nativeBtn.onclick = () => {
+        const snap = captureCurrentState();
+        void renderNativeWordMode({ ...snap, mode: 'native' });
+      };
       subbar.insertBefore(nativeBtn, subbar.firstChild);
     } catch (err) {
       if (destroyed) return;
@@ -73,8 +137,10 @@ export async function mountDocxPreview(
     }
   };
 
-  const renderNativeWordMode = async () => {
+  const renderNativeWordMode = async (restore?: DocxViewState) => {
     disconnectObservers();
+    activeScrollArea = null;
+    activeContentRoot = null;
     mode = 'native';
     subbar.innerHTML = '';
     container.innerHTML = `<div class="fp-center-state"><div>正在渲染 Word 原始排版 (${escapeHtml(options.fileName)})...</div></div>`;
@@ -118,7 +184,10 @@ export async function mountDocxPreview(
       textModeBtn.className = 'fp-icon-btn';
       textModeBtn.title = '切换到暗色友好纯文本/HTML 阅读视图';
       textModeBtn.textContent = '兼容文本';
-      textModeBtn.onclick = () => void renderFallbackTextMode();
+      textModeBtn.onclick = () => {
+        const snap = captureCurrentState();
+        void renderFallbackTextMode(undefined, { ...snap, mode: 'text' });
+      };
       subbar.appendChild(textModeBtn);
     }
 
@@ -140,6 +209,8 @@ export async function mountDocxPreview(
     scaler.appendChild(bodyHost);
     sizer.appendChild(scaler);
     scrollArea.append(styleHost, sizer);
+    activeScrollArea = scrollArea;
+    activeContentRoot = bodyHost;
 
     try {
       // Mount container first so font metrics & layout can settle cleanly
@@ -382,8 +453,33 @@ export async function mountDocxPreview(
       };
 
       applyScale();
-      requestAnimationFrame(() => applyScale());
-      window.setTimeout(() => applyScale(), 250);
+
+      const hasRestorePos =
+        Boolean(restore) &&
+        ((restore!.scrollTop ?? 0) > 0 ||
+          (restore!.scrollLeft ?? 0) > 0 ||
+          Boolean(restore!.anchorText));
+
+      if (hasRestorePos && restore) {
+        const restoreSnapshot = restore;
+        cancelPendingRestore = scheduleScrollRestore(
+          scrollArea,
+          () => {
+            applyScale();
+            scrollArea.scrollTop = computeRestoredScrollTop(
+              scrollArea,
+              bodyHost,
+              restoreSnapshot,
+            );
+            scrollArea.scrollLeft = restoreSnapshot.scrollLeft || 0;
+          },
+          () => destroyed || mode !== 'native',
+          [100, 260, 480],
+        );
+      } else {
+        requestAnimationFrame(() => applyScale());
+        window.setTimeout(() => applyScale(), 250);
+      }
 
       if (typeof ResizeObserver !== 'undefined') {
         resizeObserver = new ResizeObserver(() => applyScale());
@@ -395,19 +491,24 @@ export async function mountDocxPreview(
       if (destroyed) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (options.onLoadFallbackHtml) {
-        await renderFallbackTextMode(`原生 Word 引擎降级至兼容视图（${msg}）`);
+        await renderFallbackTextMode(`原生 Word 引擎降级至兼容视图（${msg}）`, restore);
       } else {
         container.innerHTML = `<div class="fp-center-state" style="color:var(--fp-danger)"><div>Word 渲染失败</div><div style="font-size:12px">${escapeHtml(msg)}</div></div>`;
       }
     }
   };
 
-  await renderNativeWordMode();
+  if (mode === 'text' && options.onLoadFallbackHtml) {
+    await renderFallbackTextMode(undefined, options.initialState);
+  } else {
+    await renderNativeWordMode(options.initialState);
+  }
 
   return {
     destroy: () => {
       destroyed = true;
       disconnectObservers();
     },
+    getViewState: captureCurrentState,
   };
 }

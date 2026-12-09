@@ -2,6 +2,7 @@ import JSZip from 'jszip';
 import { init as initPptxPreview } from 'pptx-preview';
 import type { PptxSlide } from '../../server/types.js';
 import { escapeHtml } from '../utils.js';
+import type { PptxViewState } from '../view-state.js';
 import { mountPptxView } from './office.js';
 
 export interface PptxAskSlidePayload {
@@ -14,6 +15,7 @@ export interface PptxAskSlidePayload {
 export interface PptxPreviewOptions {
   fileName: string;
   initialSlide?: number;
+  initialState?: PptxViewState;
   fallbackSlides?: PptxSlide[];
   onLoadFallbackSlides?: () => Promise<PptxSlide[]>;
   onAskSlide?: (info: PptxAskSlidePayload) => void;
@@ -22,6 +24,7 @@ export interface PptxPreviewOptions {
 
 export interface PptxMountCleanup {
   destroy: () => void;
+  getViewState: () => PptxViewState;
 }
 
 type PptxViewMode = 'studio' | 'list' | 'outline';
@@ -254,22 +257,45 @@ export async function mountPptxPreview(
   pptxBytes: Uint8Array,
   options: PptxPreviewOptions,
 ): Promise<PptxMountCleanup> {
+  const initSt = options.initialState;
   let destroyed = false;
-  let viewMode: PptxViewMode = 'studio';
-  let zoomMode: PptxZoomMode = 'fit-window';
-  let manualScale = 1.0;
-  let currentIndex = Math.max(0, (options.initialSlide ?? 1) - 1);
-  let filmstripOpen = true;
-  let filmstripUserToggled = false;
-  let showNotes = false;
+  let viewMode: PptxViewMode = initSt?.viewMode ?? 'studio';
+  let zoomMode: PptxZoomMode = initSt?.zoomMode ?? 'fit-window';
+  let manualScale = initSt?.manualScale ?? 1.0;
+  let currentIndex =
+    options.initialSlide !== undefined
+      ? Math.max(0, options.initialSlide - 1)
+      : Math.max(0, initSt?.slideIndex ?? 0);
+  let filmstripOpen = initSt?.filmstripOpen ?? true;
+  let filmstripUserToggled = initSt?.filmstripUserToggled ?? false;
+  let showNotes = initSt?.showNotes ?? false;
   let isFullscreen = false;
 
   let previewer: ReturnType<typeof initPptxPreview> | null = null;
   let outlineCleanup: (() => void) | null = null;
+  let outlineGetIndex: (() => number) | null = null;
+  let activeScrollHost: HTMLElement | null = null;
+  let activeThumbList: HTMLElement | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let keyHandler: ((e: KeyboardEvent) => void) | null = null;
   let fullscreenOverlay: HTMLElement | null = null;
   let fallbackSlides = options.fallbackSlides;
+
+  const captureViewState = (): PptxViewState => {
+    const slideIdx = viewMode === 'outline' && outlineGetIndex ? outlineGetIndex() : currentIndex;
+    return {
+      viewMode,
+      slideIndex: Math.max(0, slideIdx),
+      zoomMode,
+      manualScale,
+      filmstripOpen,
+      filmstripUserToggled,
+      showNotes,
+      scrollTop: activeScrollHost?.scrollTop ?? initSt?.scrollTop ?? 0,
+      scrollLeft: activeScrollHost?.scrollLeft ?? initSt?.scrollLeft ?? 0,
+      thumbScrollTop: activeThumbList?.scrollTop ?? initSt?.thumbScrollTop,
+    };
+  };
 
   // Cached rendered slides from one-shot high-DPI pptx-preview render
   let renderedSlides: HTMLElement[] = [];
@@ -297,6 +323,9 @@ export async function mountPptxPreview(
       }
       outlineCleanup = null;
     }
+    outlineGetIndex = null;
+    activeScrollHost = null;
+    activeThumbList = null;
   };
 
   const destroyAll = () => {
@@ -368,7 +397,7 @@ export async function mountPptxPreview(
     });
 
     if (currentIndex >= renderedSlides.length) {
-      currentIndex = 0;
+      currentIndex = Math.max(0, renderedSlides.length - 1);
     }
 
     const hasVisualContent = renderedSlides.some(
@@ -377,14 +406,21 @@ export async function mountPptxPreview(
     return hasVisualContent;
   };
 
-  const renderOutlineMode = async (reasonBanner?: string) => {
+  const renderOutlineMode = async (reasonBanner?: string, restoreScrollTop?: number) => {
     cleanupViewListeners();
     viewMode = 'outline';
     const slides = await ensureFallbackSlides();
     if (destroyed) return;
 
-    const res = mountPptxView(container, subbar, slides, currentIndex + 1);
+    const res = mountPptxView(container, subbar, slides, currentIndex + 1, {
+      initialScrollTop: restoreScrollTop,
+      onSlideChange: (idx) => {
+        currentIndex = idx;
+      },
+    });
     outlineCleanup = res.destroy;
+    outlineGetIndex = res.getCurrentIndex;
+    activeScrollHost = container.querySelector<HTMLElement>('.fp-scroll-area');
 
     const backBtn = document.createElement('button');
     backBtn.className = 'fp-icon-btn primary';
@@ -423,7 +459,7 @@ export async function mountPptxPreview(
     return seg;
   };
 
-  const renderListMode = async () => {
+  const renderListMode = async (restorePos?: { scrollTop?: number; scrollLeft?: number }) => {
     cleanupViewListeners();
     viewMode = 'list';
     subbar.innerHTML = '';
@@ -436,11 +472,13 @@ export async function mountPptxPreview(
 
     const scrollArea = document.createElement('div');
     scrollArea.className = 'fp-scroll-area fp-pptx-list-stage';
+    activeScrollHost = scrollArea;
 
     const listCol = document.createElement('div');
     listCol.className = 'fp-pptx-list-col';
 
     const cardEntries: Array<{
+      item: HTMLElement;
       sizer: HTMLElement;
       scaler: HTMLElement;
     }> = [];
@@ -465,12 +503,23 @@ export async function mountPptxPreview(
       sizer.appendChild(scaler);
       item.append(badge, sizer);
       listCol.appendChild(item);
-      cardEntries.push({ sizer, scaler });
+      cardEntries.push({ item, sizer, scaler });
     });
 
     scrollArea.appendChild(listCol);
     container.innerHTML = '';
     container.appendChild(scrollArea);
+
+    scrollArea.addEventListener('scroll', () => {
+      const mid = scrollArea.scrollTop + Math.min(120, scrollArea.clientHeight * 0.25);
+      for (let i = 0; i < cardEntries.length; i++) {
+        const el = cardEntries[i].item;
+        if (el.offsetTop + el.offsetHeight > mid) {
+          currentIndex = i;
+          break;
+        }
+      }
+    });
 
     const applyListScale = () => {
       if (destroyed || viewMode !== 'list') return;
@@ -483,15 +532,33 @@ export async function mountPptxPreview(
       }
     };
 
+    const restoreListScroll = () => {
+      if (destroyed || viewMode !== 'list') return;
+      if (restorePos && ((restorePos.scrollTop ?? 0) > 0 || (restorePos.scrollLeft ?? 0) > 0)) {
+        scrollArea.scrollTop = restorePos.scrollTop ?? 0;
+        scrollArea.scrollLeft = restorePos.scrollLeft ?? 0;
+      } else if (currentIndex > 0 && cardEntries[currentIndex]) {
+        scrollArea.scrollTop = Math.max(0, cardEntries[currentIndex].item.offsetTop - 12);
+      }
+    };
+
     applyListScale();
-    requestAnimationFrame(applyListScale);
+    restoreListScroll();
+    requestAnimationFrame(() => {
+      applyListScale();
+      restoreListScroll();
+    });
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => applyListScale());
       resizeObserver.observe(scrollArea);
     }
   };
 
-  const renderStudioMode = async () => {
+  const renderStudioMode = async (restorePos?: {
+    scrollTop?: number;
+    scrollLeft?: number;
+    thumbScrollTop?: number;
+  }) => {
     cleanupViewListeners();
     viewMode = 'studio';
     subbar.innerHTML = '';
@@ -604,6 +671,7 @@ export async function mountPptxPreview(
 
     const thumbList = document.createElement('div');
     thumbList.className = 'fp-pptx-thumb-list';
+    activeThumbList = thumbList;
 
     const THUMB_W = 108;
     const THUMB_H = Math.max(48, Math.round((slideH / slideW) * THUMB_W));
@@ -653,6 +721,7 @@ export async function mountPptxPreview(
     // Main Centered Slide Viewport
     const stageViewport = document.createElement('div');
     stageViewport.className = 'fp-pptx-stage-viewport';
+    activeScrollHost = stageViewport;
 
     const stageInner = document.createElement('div');
     stageInner.className = 'fp-pptx-stage-inner';
@@ -759,7 +828,7 @@ export async function mountPptxPreview(
         : `<div class="fp-pptx-note-item" style="color:var(--fp-text-muted)">第 ${currentIndex + 1} 页暂无演讲者备注</div>`;
     };
 
-    const selectSlide = (nextIdx: number) => {
+    const selectSlide = (nextIdx: number, instant = false) => {
       if (destroyed || count === 0) return;
       currentIndex = Math.max(0, Math.min(count - 1, nextIdx));
       const slideEl = renderedSlides[currentIndex];
@@ -772,7 +841,11 @@ export async function mountPptxPreview(
       nextBtn.disabled = currentIndex === count - 1;
 
       thumbButtons.forEach((b, i) => b.classList.toggle('active', i === currentIndex));
-      thumbButtons[currentIndex]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      if (!instant) {
+        thumbButtons[currentIndex]?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      } else {
+        thumbButtons[currentIndex]?.scrollIntoView({ block: 'nearest', behavior: 'auto' });
+      }
       syncNotesDrawer();
 
       // If fullscreen presentation overlay is open, sync its slide too
@@ -947,9 +1020,21 @@ export async function mountPptxPreview(
     };
     window.addEventListener('keydown', keyHandler);
 
-    selectSlide(currentIndex);
+    selectSlide(currentIndex, Boolean(restorePos));
     applyStageLayout();
-    requestAnimationFrame(applyStageLayout);
+    const applyRestoreScroll = () => {
+      if (destroyed || viewMode !== 'studio' || !restorePos) return;
+      if (typeof restorePos.thumbScrollTop === 'number' && restorePos.thumbScrollTop > 0) {
+        thumbList.scrollTop = restorePos.thumbScrollTop;
+      }
+      if ((restorePos.scrollTop ?? 0) > 0) stageViewport.scrollTop = restorePos.scrollTop!;
+      if ((restorePos.scrollLeft ?? 0) > 0) stageViewport.scrollLeft = restorePos.scrollLeft!;
+    };
+    applyRestoreScroll();
+    requestAnimationFrame(() => {
+      applyStageLayout();
+      applyRestoreScroll();
+    });
     window.setTimeout(applyStageLayout, 200);
 
     if (typeof ResizeObserver !== 'undefined') {
@@ -964,24 +1049,34 @@ export async function mountPptxPreview(
 
   try {
     const ok = await ensureSlidesRendered();
-    if (destroyed) return { destroy: destroyAll };
+    if (destroyed) return { destroy: destroyAll, getViewState: captureViewState };
 
     if (!ok) {
       const slides = await ensureFallbackSlides();
       if (slides.length > 0) {
-        await renderOutlineMode('该 PPTX 缺少主题母版定义，已自动切换至结构大纲视图');
+        await renderOutlineMode(
+          '该 PPTX 缺少主题母版定义，已自动切换至结构大纲视图',
+          initSt?.viewMode === 'outline' ? initSt.scrollTop : undefined,
+        );
       } else {
         container.innerHTML = `<div class="fp-center-state"><div>未检测到可显示的幻灯片内容</div></div>`;
       }
+    } else if (viewMode === 'list') {
+      await renderListMode(initSt);
+    } else if (viewMode === 'outline') {
+      await renderOutlineMode(undefined, initSt?.scrollTop);
     } else {
-      await renderStudioMode();
+      await renderStudioMode(initSt);
     }
   } catch (err) {
-    if (destroyed) return { destroy: destroyAll };
+    if (destroyed) return { destroy: destroyAll, getViewState: captureViewState };
     const msg = err instanceof Error ? err.message : String(err);
     const slides = await ensureFallbackSlides();
     if (slides.length > 0) {
-      await renderOutlineMode(`幻灯片图形渲染降级至结构视图（${msg}）`);
+      await renderOutlineMode(
+        `幻灯片图形渲染降级至结构视图（${msg}）`,
+        initSt?.viewMode === 'outline' ? initSt.scrollTop : undefined,
+      );
     } else {
       container.innerHTML = `<div class="fp-center-state" style="color:var(--fp-danger)"><div>PPTX 渲染失败</div><div style="font-size:12px">${escapeHtml(msg)}</div></div>`;
     }
@@ -992,5 +1087,6 @@ export async function mountPptxPreview(
       destroyed = true;
       destroyAll();
     },
+    getViewState: captureViewState,
   };
 }

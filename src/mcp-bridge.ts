@@ -192,7 +192,7 @@ export class McpAppBridge {
     }
 
     // 3. MCP App iframe mode
-    const app = new App({ name: 'File Preview Studio', version: '2.7.0' }, {});
+    const app = new App({ name: 'File Preview Studio', version: '2.8.0' }, {});
     this.app = app;
     this.mode = 'mcp';
 

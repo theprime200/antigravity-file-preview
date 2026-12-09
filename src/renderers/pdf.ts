@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist/build/pdf.mjs';
 import { WorkerMessageHandler } from 'pdfjs-dist/build/pdf.worker.mjs';
 import type { McpAppBridge } from '../mcp-bridge.js';
+import type { PdfViewState } from '../view-state.js';
 
 // Install in-process PDF.js worker so ZERO `new Worker()` / external script loads happen under strict CSP!
 (globalThis as unknown as { pdfjsWorker?: { WorkerMessageHandler: unknown } }).pdfjsWorker = {
@@ -9,6 +10,7 @@ import type { McpAppBridge } from '../mcp-bridge.js';
 
 export interface PdfMountCleanup {
   destroy: () => void;
+  getViewState: () => PdfViewState;
 }
 
 interface PdfTextLayerInstance {
@@ -20,8 +22,9 @@ export async function mountPdfView(
   container: HTMLElement,
   subbar: HTMLElement,
   pdfBytes: Uint8Array,
-  initialPage = 1,
+  explicitInitialPage?: number,
   bridge?: McpAppBridge,
+  initialState?: PdfViewState,
 ): Promise<PdfMountCleanup> {
   container.innerHTML = `<div class="fp-center-state"><div>正在解析 PDF 文档（支持中文 CMap 与可选文字层）...</div></div>`;
   subbar.innerHTML = '';
@@ -66,10 +69,13 @@ export async function mountPdfView(
   const pdfDoc = await loadingTask.promise;
   const numPages = pdfDoc.numPages;
 
-  let scale = 1.0;
-  let fitWidth = true;
-  let rotation = 0;
-  let currentPageNum = Math.min(Math.max(1, initialPage), numPages);
+  let scale = initialState?.scale ?? 1.0;
+  let fitWidth = initialState?.fitWidth ?? true;
+  let rotation = initialState?.rotation ?? 0;
+  const startPage = explicitInitialPage ?? initialState?.page ?? 1;
+  const startOffsetRatio = explicitInitialPage !== undefined ? 0 : (initialState?.pageOffsetRatio ?? 0);
+  const startScrollLeft = explicitInitialPage !== undefined ? 0 : (initialState?.scrollLeft ?? 0);
+  let currentPageNum = Math.min(Math.max(1, startPage), numPages);
   let observer: IntersectionObserver | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let resizeTimer: number | null = null;
@@ -180,7 +186,17 @@ export async function mountPdfView(
   const firstPage = await pdfDoc.getPage(1);
   if (destroyed) {
     void pdfDoc.destroy();
-    return { destroy: () => {} };
+    return {
+      destroy: () => {},
+      getViewState: () => ({
+        page: currentPageNum,
+        pageOffsetRatio: startOffsetRatio,
+        scrollLeft: startScrollLeft,
+        fitWidth,
+        scale,
+        rotation,
+      }),
+    };
   }
   const firstVp0 = firstPage.getViewport({ scale: 1, rotation: 0 });
   pageBaseSizes.set(1, { width: firstVp0.width, height: firstVp0.height });
@@ -306,7 +322,18 @@ export async function mountPdfView(
     }
   };
 
-  const buildPages = (preservePage = currentPageNum) => {
+  const capturePageOffsetRatio = (): number => {
+    const wrap = pageWraps[currentPageNum - 1];
+    if (!wrap || wrap.offsetHeight <= 0) return 0;
+    const delta = scrollArea.scrollTop - wrap.offsetTop;
+    return Math.max(0, Math.min(0.99, delta / wrap.offsetHeight));
+  };
+
+  const buildPages = (
+    preservePage = currentPageNum,
+    preserveOffsetRatio = 0,
+    preserveScrollLeft = 0,
+  ) => {
     if (destroyed) return;
     renderGeneration++;
     const gen = renderGeneration;
@@ -319,7 +346,7 @@ export async function mountPdfView(
 
     const effScale = computeEffectiveScale();
     lastStageWidth = scrollArea.clientWidth;
-    zoomLabel.textContent = fitWidth ? `${Math.round(effScale * 100)}%` : `${Math.round(effScale * 100)}%`;
+    zoomLabel.textContent = `${Math.round(effScale * 100)}%`;
     fitBtn.classList.toggle('active', fitWidth);
     resetZoomBtn.classList.toggle('active', !fitWidth && Math.abs(effScale - 1.0) < 0.01);
 
@@ -360,13 +387,38 @@ export async function mountPdfView(
       observer.observe(wrap);
     }
 
+    const clampedPage = Math.min(Math.max(1, preservePage), numPages);
+    currentPageNum = clampedPage;
     updateNavButtons();
-    if (preservePage > 1 && preservePage <= numPages) {
-      requestAnimationFrame(() => jumpToPage(preservePage, false));
-    } else if (pageWraps[0]) {
-      // Immediately render page 1 & 2 even before IntersectionObserver fires (helps headless screenshots too)
-      void renderSinglePage(1, pageWraps[0], effScale, gen);
-      if (pageWraps[1]) void renderSinglePage(2, pageWraps[1], effScale, gen);
+
+    const applyExactPosition = () => {
+      if (destroyed || gen !== renderGeneration) return;
+      const target = pageWraps[clampedPage - 1];
+      if (!target) return;
+      const offsetPx = Math.round(Math.max(0, Math.min(0.99, preserveOffsetRatio)) * target.offsetHeight);
+      scrollArea.scrollTop = Math.max(0, target.offsetTop + offsetPx);
+      if (preserveScrollLeft > 0) {
+        scrollArea.scrollLeft = preserveScrollLeft;
+      }
+      currentPageNum = clampedPage;
+      updateNavButtons();
+    };
+
+    if (clampedPage > 1 || preserveOffsetRatio > 0 || preserveScrollLeft > 0) {
+      applyExactPosition();
+      requestAnimationFrame(applyExactPosition);
+    }
+
+    // Immediately render target page + neighbors so refresh has zero blank placeholder flash
+    const targetWrap = pageWraps[clampedPage - 1];
+    if (targetWrap) {
+      void renderSinglePage(clampedPage, targetWrap, effScale, gen);
+      if (clampedPage + 1 <= numPages && pageWraps[clampedPage]) {
+        void renderSinglePage(clampedPage + 1, pageWraps[clampedPage], effScale, gen);
+      }
+      if (clampedPage - 1 >= 1 && pageWraps[clampedPage - 2]) {
+        void renderSinglePage(clampedPage - 1, pageWraps[clampedPage - 2], effScale, gen);
+      }
     }
   };
 
@@ -389,29 +441,34 @@ export async function mountPdfView(
   pageInput.onchange = () => jumpToPage(Number(pageInput.value));
 
   zoomOutBtn.onclick = () => {
+    const ratio = capturePageOffsetRatio();
     if (fitWidth) scale = computeEffectiveScale();
     fitWidth = false;
     scale = Math.max(0.4, Math.round((scale - 0.15) * 100) / 100);
-    buildPages(currentPageNum);
+    buildPages(currentPageNum, ratio, scrollArea.scrollLeft);
   };
   zoomInBtn.onclick = () => {
+    const ratio = capturePageOffsetRatio();
     if (fitWidth) scale = computeEffectiveScale();
     fitWidth = false;
     scale = Math.min(3.0, Math.round((scale + 0.15) * 100) / 100);
-    buildPages(currentPageNum);
+    buildPages(currentPageNum, ratio, scrollArea.scrollLeft);
   };
   fitBtn.onclick = () => {
+    const ratio = capturePageOffsetRatio();
     fitWidth = true;
-    buildPages(currentPageNum);
+    buildPages(currentPageNum, ratio, 0);
   };
   resetZoomBtn.onclick = () => {
+    const ratio = capturePageOffsetRatio();
     fitWidth = false;
     scale = 1.0;
-    buildPages(currentPageNum);
+    buildPages(currentPageNum, ratio, scrollArea.scrollLeft);
   };
   rotateBtn.onclick = () => {
+    const ratio = capturePageOffsetRatio();
     rotation = (rotation + 90) % 360;
-    buildPages(currentPageNum);
+    buildPages(currentPageNum, ratio, 0);
   };
 
   if (typeof ResizeObserver !== 'undefined') {
@@ -421,13 +478,13 @@ export async function mountPdfView(
       if (w < 120 || Math.abs(w - lastStageWidth) < 18) return;
       if (resizeTimer) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
-        if (!destroyed && fitWidth) buildPages(currentPageNum);
+        if (!destroyed && fitWidth) buildPages(currentPageNum, capturePageOffsetRatio(), scrollArea.scrollLeft);
       }, 180);
     });
     resizeObserver.observe(scrollArea);
   }
 
-  buildPages(currentPageNum);
+  buildPages(currentPageNum, startOffsetRatio, startScrollLeft);
 
   return {
     destroy: () => {
@@ -439,5 +496,13 @@ export async function mountPdfView(
       cancelAllActiveTasks();
       void pdfDoc.destroy();
     },
+    getViewState: () => ({
+      page: currentPageNum,
+      pageOffsetRatio: capturePageOffsetRatio(),
+      scrollLeft: scrollArea.scrollLeft,
+      fitWidth,
+      scale,
+      rotation,
+    }),
   };
 }

@@ -7,6 +7,12 @@ import {
   iconForKind,
   sanitizeHtml,
 } from '../utils.js';
+import {
+  scheduleScrollRestore,
+  type ArchiveViewState,
+  type TabViewState,
+  type TreeViewState,
+} from '../view-state.js';
 import { renderCodeLinesInto } from './code.js';
 import { renderMarkdownContent } from './markdown.js';
 
@@ -20,11 +26,14 @@ export function mountTreeView(
     rawText: string;
     language: string;
     mode: 'tree' | 'source';
+    initialState?: TabViewState;
     onModeChange: (m: 'tree' | 'source') => void;
     renderSourceInto: (el: HTMLElement) => void;
     onToast: (msg: string) => void;
   },
-): void {
+): { getViewState: () => TabViewState; destroy: () => void } {
+  let destroyed = false;
+  let cancelRestore: (() => void) | null = null;
   subbar.innerHTML = '';
   container.innerHTML = '';
 
@@ -46,14 +55,37 @@ export function mountTreeView(
     scroll.className = 'fp-scroll-area';
     container.appendChild(scroll);
     options.renderSourceInto(scroll);
-    return;
+    if (options.initialState && ((options.initialState.scrollTop ?? 0) > 0 || (options.initialState.scrollLeft ?? 0) > 0)) {
+      const st = options.initialState;
+      cancelRestore = scheduleScrollRestore(
+        scroll,
+        () => {
+          scroll.scrollTop = st.scrollTop ?? 0;
+          scroll.scrollLeft = st.scrollLeft ?? 0;
+        },
+        () => destroyed,
+        [60],
+      );
+    }
+    return {
+      getViewState: () => ({
+        scrollTop: scroll.scrollTop,
+        scrollLeft: scroll.scrollLeft,
+        tree: options.initialState?.tree,
+      }),
+      destroy: () => {
+        destroyed = true;
+        cancelRestore?.();
+      },
+    };
   }
 
-  let defaultDepth = 2;
-  let filterText = '';
+  let defaultDepth = options.initialState?.tree?.defaultDepth ?? 2;
+  let filterText = options.initialState?.tree?.filterText ?? '';
 
   const filterInput = document.createElement('input');
   filterInput.type = 'text';
+  filterInput.value = filterText;
   filterInput.placeholder = '过滤键名或值...';
   filterInput.style.cssText =
     'width:170px;height:24px;padding:0 8px;border:1px solid var(--fp-border);border-radius:6px;background:var(--fp-bg);color:var(--fp-text);font-size:12px;outline:none;';
@@ -232,6 +264,37 @@ export function mountTreeView(
   });
 
   rebuild();
+  const initTree = options.initialState?.tree;
+  if (initTree && (initTree.scrollTop > 0 || initTree.scrollLeft > 0)) {
+    cancelRestore = scheduleScrollRestore(
+      scroll,
+      () => {
+        scroll.scrollTop = initTree.scrollTop;
+        scroll.scrollLeft = initTree.scrollLeft;
+      },
+      () => destroyed,
+      [60],
+    );
+  }
+  return {
+    getViewState: (): TabViewState => {
+      const tree: TreeViewState = {
+        defaultDepth,
+        filterText,
+        scrollTop: scroll.scrollTop,
+        scrollLeft: scroll.scrollLeft,
+      };
+      return {
+        scrollTop: scroll.scrollTop,
+        scrollLeft: scroll.scrollLeft,
+        tree,
+      };
+    },
+    destroy: () => {
+      destroyed = true;
+      cancelRestore?.();
+    },
+  };
 }
 
 // ---------- HTML Safe Shadow DOM Preview ----------
@@ -242,10 +305,13 @@ export function mountHtmlView(
   options: {
     htmlText: string;
     mode: 'rendered' | 'source';
+    initialState?: TabViewState;
     onModeChange: (m: 'rendered' | 'source') => void;
     renderSourceInto: (el: HTMLElement) => void;
   },
-): void {
+): { getViewState: () => TabViewState; destroy: () => void } {
+  let destroyed = false;
+  let cancelRestore: (() => void) | null = null;
   subbar.innerHTML = '';
   container.innerHTML = '';
 
@@ -267,7 +333,25 @@ export function mountHtmlView(
     scroll.className = 'fp-scroll-area';
     container.appendChild(scroll);
     options.renderSourceInto(scroll);
-    return;
+    if (options.initialState && ((options.initialState.scrollTop ?? 0) > 0 || (options.initialState.scrollLeft ?? 0) > 0)) {
+      const st = options.initialState;
+      cancelRestore = scheduleScrollRestore(
+        scroll,
+        () => {
+          scroll.scrollTop = st.scrollTop ?? 0;
+          scroll.scrollLeft = st.scrollLeft ?? 0;
+        },
+        () => destroyed,
+        [60],
+      );
+    }
+    return {
+      getViewState: () => ({ scrollTop: scroll.scrollTop, scrollLeft: scroll.scrollLeft }),
+      destroy: () => {
+        destroyed = true;
+        cancelRestore?.();
+      },
+    };
   }
 
   const hasScripts = /<script\b/i.test(options.htmlText);
@@ -291,6 +375,27 @@ export function mountHtmlView(
 
   scroll.appendChild(host);
   container.appendChild(scroll);
+
+  if (options.initialState && ((options.initialState.scrollTop ?? 0) > 0 || (options.initialState.scrollLeft ?? 0) > 0)) {
+    const st = options.initialState;
+    cancelRestore = scheduleScrollRestore(
+      scroll,
+      () => {
+        const maxT = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+        scroll.scrollTop = Math.min(maxT, st.scrollTop ?? 0);
+        scroll.scrollLeft = st.scrollLeft ?? 0;
+      },
+      () => destroyed,
+      [80, 240],
+    );
+  }
+  return {
+    getViewState: () => ({ scrollTop: scroll.scrollTop, scrollLeft: scroll.scrollLeft }),
+    destroy: () => {
+      destroyed = true;
+      cancelRestore?.();
+    },
+  };
 }
 
 // ---------- ZIP Archive Explorer ----------
@@ -310,12 +415,14 @@ export function mountArchiveView(
     base64?: string;
     warning?: string;
   }>,
-): void {
+  initialState?: ArchiveViewState,
+): { getViewState: () => ArchiveViewState } {
   subbar.innerHTML = '';
   container.innerHTML = '';
 
   const searchInput = document.createElement('input');
   searchInput.type = 'text';
+  searchInput.value = initialState?.search ?? '';
   searchInput.placeholder = '过滤压缩包内文件...';
   searchInput.style.cssText =
     'width:190px;height:24px;padding:0 8px;border:1px solid var(--fp-border);border-radius:6px;background:var(--fp-bg);color:var(--fp-text);font-size:12px;outline:none;';
@@ -339,7 +446,54 @@ export function mountArchiveView(
   split.append(listEl, previewEl);
   container.appendChild(split);
 
-  let selectedPath = '';
+  let selectedPath = initialState?.selectedPath ?? '';
+
+  const openEntryByPath = async (entryPath: string, name: string, restorePreviewTop = 0) => {
+    selectedPath = entryPath;
+    renderList(searchInput.value);
+    previewEl.innerHTML = `<div class="fp-center-state">正在解压预览 ${escapeHtml(name)}...</div>`;
+    try {
+      const res = await onOpenEntry(entryPath);
+      previewEl.innerHTML = '';
+      const head = document.createElement('div');
+      head.className = 'fp-subbar';
+      head.innerHTML = `<strong style="font-size:12px">${escapeHtml(res.entryPath)}</strong><span class="fp-badge">${escapeHtml(res.kind)}</span><span style="font-size:11px;color:var(--fp-text-muted);margin-left:auto">${formatBytes(res.size)}</span>`;
+      previewEl.appendChild(head);
+
+      if (res.warning) {
+        const b = document.createElement('div');
+        b.className = 'fp-banner';
+        b.textContent = res.warning;
+        previewEl.appendChild(b);
+      }
+
+      const body = document.createElement('div');
+      body.className = 'fp-scroll-area';
+      previewEl.appendChild(body);
+
+      if (res.kind === 'image' && res.base64) {
+        body.style.cssText = 'display:flex;align-items:center;justify-content:center;padding:16px;background:var(--fp-stage-bg);';
+        body.innerHTML = `<img src="data:${res.mimeType};base64,${res.base64}" style="max-width:100%;max-height:100%;border-radius:6px" />`;
+      } else if (res.kind === 'markdown' && res.text !== undefined) {
+        const prose = document.createElement('article');
+        prose.className = 'fp-prose';
+        prose.innerHTML = renderMarkdownContent(res.text).html;
+        body.appendChild(prose);
+      } else if (res.text !== undefined) {
+        renderCodeLinesInto(body, res.text, res.language, { wordWrap: true, fontSize: 12 });
+      } else {
+        body.innerHTML = `<div class="fp-center-state">此压缩包内文件暂不支持直接渲染</div>`;
+      }
+      if (restorePreviewTop > 0) {
+        body.scrollTop = restorePreviewTop;
+        requestAnimationFrame(() => {
+          body.scrollTop = restorePreviewTop;
+        });
+      }
+    } catch (err) {
+      previewEl.innerHTML = `<div class="fp-center-state" style="color:var(--fp-danger)">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
+    }
+  };
 
   const renderList = (query = '') => {
     const q = query.trim().toLowerCase();
@@ -357,53 +511,31 @@ export function mountArchiveView(
         <span class="fp-file-row-meta">${entry.isDir ? '' : formatBytes(entry.size)}</span>
       `;
       if (!entry.isDir) {
-        row.onclick = async () => {
-          selectedPath = entry.path;
-          renderList(searchInput.value);
-          previewEl.innerHTML = `<div class="fp-center-state">正在解压预览 ${escapeHtml(entry.name)}...</div>`;
-          try {
-            const res = await onOpenEntry(entry.path);
-            previewEl.innerHTML = '';
-            const head = document.createElement('div');
-            head.className = 'fp-subbar';
-            head.innerHTML = `<strong style="font-size:12px">${escapeHtml(res.entryPath)}</strong><span class="fp-badge">${escapeHtml(res.kind)}</span><span style="font-size:11px;color:var(--fp-text-muted);margin-left:auto">${formatBytes(res.size)}</span>`;
-            previewEl.appendChild(head);
-
-            if (res.warning) {
-              const b = document.createElement('div');
-              b.className = 'fp-banner';
-              b.textContent = res.warning;
-              previewEl.appendChild(b);
-            }
-
-            const body = document.createElement('div');
-            body.className = 'fp-scroll-area';
-            previewEl.appendChild(body);
-
-            if (res.kind === 'image' && res.base64) {
-              body.style.cssText = 'display:flex;align-items:center;justify-content:center;padding:16px;background:var(--fp-stage-bg);';
-              body.innerHTML = `<img src="data:${res.mimeType};base64,${res.base64}" style="max-width:100%;max-height:100%;border-radius:6px" />`;
-            } else if (res.kind === 'markdown' && res.text !== undefined) {
-              const prose = document.createElement('article');
-              prose.className = 'fp-prose';
-              prose.innerHTML = renderMarkdownContent(res.text).html;
-              body.appendChild(prose);
-            } else if (res.text !== undefined) {
-              renderCodeLinesInto(body, res.text, res.language, { wordWrap: true, fontSize: 12 });
-            } else {
-              body.innerHTML = `<div class="fp-center-state">此压缩包内文件暂不支持直接渲染</div>`;
-            }
-          } catch (err) {
-            previewEl.innerHTML = `<div class="fp-center-state" style="color:var(--fp-danger)">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
-          }
-        };
+        row.onclick = () => void openEntryByPath(entry.path, entry.name);
       }
       listEl.appendChild(row);
     }
   };
 
   searchInput.addEventListener('input', () => renderList(searchInput.value));
-  renderList();
+  renderList(searchInput.value);
+  if (initialState?.listScrollTop && initialState.listScrollTop > 0) {
+    listEl.scrollTop = initialState.listScrollTop;
+  }
+  if (selectedPath) {
+    const match = archive.entries.find((e) => !e.isDir && e.path === selectedPath);
+    if (match) {
+      void openEntryByPath(match.path, match.name, initialState?.previewScrollTop ?? 0);
+    }
+  }
+  return {
+    getViewState: () => ({
+      selectedPath,
+      search: searchInput.value,
+      listScrollTop: listEl.scrollTop,
+      previewScrollTop: previewEl.querySelector<HTMLElement>('.fp-scroll-area')?.scrollTop ?? 0,
+    }),
+  };
 }
 
 // ---------- Hex + ASCII Binary Inspector ----------
@@ -413,7 +545,8 @@ export function mountHexView(
   subbar: HTMLElement,
   initial: HexSlice,
   onLoadSlice?: (offset: number) => Promise<HexSlice>,
-): void {
+  initialState?: TabViewState,
+): { getViewState: () => TabViewState } {
   let slice = initial;
   subbar.innerHTML = '';
   container.innerHTML = '';
@@ -480,4 +613,17 @@ export function mountHexView(
   };
 
   render();
+  if (initialState?.scrollTop && initialState.scrollTop > 0) {
+    scroll.scrollTop = initialState.scrollTop;
+    requestAnimationFrame(() => {
+      scroll.scrollTop = initialState.scrollTop ?? 0;
+    });
+  }
+  return {
+    getViewState: () => ({
+      hexOffset: slice.offset,
+      scrollTop: scroll.scrollTop,
+      scrollLeft: scroll.scrollLeft,
+    }),
+  };
 }

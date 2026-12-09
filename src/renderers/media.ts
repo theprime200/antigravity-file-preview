@@ -1,7 +1,10 @@
 import { escapeHtml, formatBytes, sanitizeHtml } from '../utils.js';
+import type { AudioVideoViewState, MediaViewState } from '../view-state.js';
 
 export interface MediaCleanup {
   destroy: () => void;
+  getViewState?: () => MediaViewState | AudioVideoViewState;
+  getScrollState?: () => { scrollTop: number; scrollLeft: number };
 }
 
 export function mountImageView(
@@ -14,16 +17,18 @@ export function mountImageView(
     size: number;
     isSvg?: boolean;
     showSvgSource?: boolean;
+    initialState?: MediaViewState;
+    initialSourceScroll?: { scrollTop?: number; scrollLeft?: number };
     onToggleSvgSource?: () => void;
     renderSourceInto?: (el: HTMLElement) => void;
   },
 ): MediaCleanup {
-  let zoom = 1;
-  let rotation = 0;
-  let panX = 0;
-  let panY = 0;
-  let fitMode = true;
-  let backdrop: 'checker' | 'bg-light' | 'bg-dark' = 'checker';
+  let zoom = options.initialState?.zoom ?? 1;
+  let rotation = options.initialState?.rotation ?? 0;
+  let panX = options.initialState?.panX ?? 0;
+  let panY = options.initialState?.panY ?? 0;
+  let fitMode = options.initialState?.fitMode ?? true;
+  let backdrop: 'checker' | 'bg-light' | 'bg-dark' = options.initialState?.backdrop ?? 'checker';
   let naturalInfo = '';
 
   subbar.innerHTML = '';
@@ -49,7 +54,19 @@ export function mountImageView(
     scroll.className = 'fp-scroll-area';
     container.appendChild(scroll);
     options.renderSourceInto(scroll);
-    return { destroy: () => {} };
+    if (options.initialSourceScroll) {
+      scroll.scrollTop = options.initialSourceScroll.scrollTop ?? 0;
+      scroll.scrollLeft = options.initialSourceScroll.scrollLeft ?? 0;
+      requestAnimationFrame(() => {
+        scroll.scrollTop = options.initialSourceScroll?.scrollTop ?? 0;
+        scroll.scrollLeft = options.initialSourceScroll?.scrollLeft ?? 0;
+      });
+    }
+    return {
+      destroy: () => {},
+      getViewState: () => ({ zoom, rotation, panX, panY, fitMode, backdrop }),
+      getScrollState: () => ({ scrollTop: scroll.scrollTop, scrollLeft: scroll.scrollLeft }),
+    };
   }
 
   const infoSpan = document.createElement('span');
@@ -222,12 +239,17 @@ export function mountImageView(
   viewport.addEventListener('pointermove', onPointerMove);
   viewport.addEventListener('pointerup', onPointerUp);
 
+  if (options.initialState) {
+    applyTransform();
+  }
+
   return {
     destroy: () => {
       viewport.removeEventListener('pointerdown', onPointerDown);
       viewport.removeEventListener('pointermove', onPointerMove);
       viewport.removeEventListener('pointerup', onPointerUp);
     },
+    getViewState: () => ({ zoom, rotation, panX, panY, fitMode, backdrop }),
   };
 }
 
@@ -240,6 +262,7 @@ export function mountAudioVideoView(
     name: string;
     mimeType: string;
     size: number;
+    initialState?: AudioVideoViewState;
   },
 ): MediaCleanup {
   subbar.innerHTML = '';
@@ -273,6 +296,24 @@ export function mountAudioVideoView(
     mediaEl = audio;
   }
 
+  const initRate = options.initialState?.playbackRate ?? 1;
+  mediaEl.playbackRate = initRate;
+  if (options.initialState?.currentTime && options.initialState.currentTime > 0) {
+    const targetTime = options.initialState.currentTime;
+    mediaEl.addEventListener(
+      'loadedmetadata',
+      () => {
+        try {
+          mediaEl.currentTime = Math.min(targetTime, Number.isFinite(mediaEl.duration) ? mediaEl.duration : targetTime);
+          mediaEl.playbackRate = initRate;
+        } catch {
+          // ignore
+        }
+      },
+      { once: true },
+    );
+  }
+
   // Playback speed selector
   const speedSeg = document.createElement('div');
   speedSeg.className = 'fp-seg';
@@ -281,7 +322,7 @@ export function mountAudioVideoView(
   for (const r of rates) {
     const btn = document.createElement('button');
     btn.textContent = `${r}x`;
-    if (r === 1) btn.className = 'active';
+    if (r === initRate) btn.className = 'active';
     btn.onclick = () => {
       mediaEl.playbackRate = r;
       for (const b of btns) b.classList.remove('active');
@@ -303,5 +344,9 @@ export function mountAudioVideoView(
       mediaEl.removeAttribute('src');
       mediaEl.load();
     },
+    getViewState: () => ({
+      currentTime: Number.isFinite(mediaEl.currentTime) ? mediaEl.currentTime : 0,
+      playbackRate: mediaEl.playbackRate || 1,
+    }),
   };
 }

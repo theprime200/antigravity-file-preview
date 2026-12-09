@@ -1,5 +1,12 @@
 import type { NotebookCell, PptxSlide, SpreadsheetPayload } from '../../server/types.js';
 import { copyToClipboard, escapeHtml, highlightCode, sanitizeHtml } from '../utils.js';
+import {
+  captureTextAnchor,
+  computeRestoredScrollTop,
+  scheduleScrollRestore,
+  type SpreadsheetViewState,
+  type TabViewState,
+} from '../view-state.js';
 import { renderMarkdownContent } from './markdown.js';
 
 // ---------- DOCX Renderer ----------
@@ -76,18 +83,22 @@ export function mountSpreadsheetView(
   initial: SpreadsheetPayload,
   onQuery: (params: SpreadsheetQueryParams) => Promise<SpreadsheetPayload>,
   onToast: (msg: string) => void,
-): void {
+  initialState?: SpreadsheetViewState,
+): { getViewState: () => SpreadsheetViewState; destroy: () => void } {
   let state: SpreadsheetPayload = initial;
-  let search = '';
-  let sortCol: number | undefined;
-  let sortDir: 'asc' | 'desc' = 'asc';
+  let search = initialState?.search ?? '';
+  let sortCol: number | undefined = initialState?.sortCol;
+  let sortDir: 'asc' | 'desc' = initialState?.sortDir ?? 'asc';
   let loading = false;
+  let destroyed = false;
+  let cancelRestore: (() => void) | null = null;
 
   subbar.innerHTML = '';
   container.innerHTML = '';
 
   const searchInput = document.createElement('input');
   searchInput.type = 'text';
+  searchInput.value = search;
   searchInput.placeholder = '筛选行内容...';
   searchInput.style.cssText =
     'width:190px;max-width:42vw;height:25px;padding:0 8px;border:1px solid var(--fp-border);border-radius:6px;background:var(--fp-bg);color:var(--fp-text);font-size:12px;outline:none;';
@@ -301,7 +312,66 @@ export function mountSpreadsheetView(
   prevBtn.onclick = () => void fetchPage({ offset: Math.max(0, state.offset - state.limit) });
   nextBtn.onclick = () => void fetchPage({ offset: state.offset + state.limit });
 
+  const restoreScrollNow = (top: number, left: number) => {
+    if (top <= 0 && left <= 0) return;
+    cancelRestore?.();
+    cancelRestore = scheduleScrollRestore(
+      scrollArea,
+      () => {
+        const maxT = Math.max(0, scrollArea.scrollHeight - scrollArea.clientHeight);
+        const maxL = Math.max(0, scrollArea.scrollWidth - scrollArea.clientWidth);
+        scrollArea.scrollTop = Math.min(maxT, top);
+        scrollArea.scrollLeft = Math.min(maxL, left);
+      },
+      () => destroyed,
+      [60, 180],
+    );
+  };
+
   renderGrid();
+
+  // Restore active sheet / search / sort / page / scroll position seamlessly after refresh
+  if (initialState) {
+    const targetSheetExists = initial.sheets.some((s) => s.name === initialState.sheet);
+    const targetSheet = targetSheetExists ? initialState.sheet : initial.activeSheet;
+    const needsServerRestore =
+      targetSheet !== state.activeSheet ||
+      (initialState.offset > 0 && initialState.offset !== state.offset) ||
+      Boolean(initialState.search) ||
+      initialState.sortCol !== undefined;
+
+    if (needsServerRestore) {
+      void fetchPage({
+        sheet: targetSheet,
+        offset: initialState.offset,
+        search: initialState.search,
+        sortCol: initialState.sortCol,
+        sortDir: initialState.sortDir,
+      }).then(() => {
+        if (!destroyed) {
+          restoreScrollNow(initialState.scrollTop, initialState.scrollLeft);
+        }
+      });
+    } else {
+      restoreScrollNow(initialState.scrollTop, initialState.scrollLeft);
+    }
+  }
+
+  return {
+    getViewState: () => ({
+      sheet: state.activeSheet,
+      offset: state.offset,
+      search,
+      sortCol,
+      sortDir,
+      scrollTop: scrollArea.scrollTop,
+      scrollLeft: scrollArea.scrollLeft,
+    }),
+    destroy: () => {
+      destroyed = true;
+      cancelRestore?.();
+    },
+  };
 }
 
 // ---------- PowerPoint (PPTX) Slide Deck Renderer ----------
@@ -311,13 +381,17 @@ export function mountPptxView(
   subbar: HTMLElement,
   slides: PptxSlide[],
   initialSlide = 1,
-): { destroy: () => void } {
+  options?: {
+    initialScrollTop?: number;
+    onSlideChange?: (idx: number) => void;
+  },
+): { destroy: () => void; getCurrentIndex: () => number; getScrollTop: () => number } {
   subbar.innerHTML = '';
   container.innerHTML = '';
 
   if (slides.length === 0) {
     container.innerHTML = `<div class="fp-center-state">未能从该 PPTX 中解析出幻灯片内容</div>`;
-    return { destroy: () => {} };
+    return { destroy: () => {}, getCurrentIndex: () => 0, getScrollTop: () => 0 };
   }
 
   let currentIdx = Math.min(Math.max(0, initialSlide - 1), slides.length - 1);
@@ -344,6 +418,7 @@ export function mountPptxView(
   container.append(scroll, filmstrip);
 
   const renderSlide = () => {
+    options?.onSlideChange?.(currentIdx);
     const s = slides[currentIdx];
     counter.textContent = `第 ${currentIdx + 1} / ${slides.length} 页`;
     prevBtn.disabled = currentIdx <= 0;
@@ -448,8 +523,16 @@ export function mountPptxView(
   window.addEventListener('keydown', onKeyDown);
 
   renderSlide();
+  if (options?.initialScrollTop && options.initialScrollTop > 0) {
+    scroll.scrollTop = options.initialScrollTop;
+    requestAnimationFrame(() => {
+      scroll.scrollTop = options.initialScrollTop ?? 0;
+    });
+  }
   return {
     destroy: () => window.removeEventListener('keydown', onKeyDown),
+    getCurrentIndex: () => currentIdx,
+    getScrollTop: () => scroll.scrollTop,
   };
 }
 
@@ -460,7 +543,8 @@ export function mountNotebookView(
   subbar: HTMLElement,
   notebook: { language: string; kernelName: string; cells: NotebookCell[] },
   onOpenLink?: (url: string) => void,
-): void {
+  initialState?: TabViewState,
+): { getViewState: () => TabViewState; destroy: () => void } {
   subbar.innerHTML = '';
   container.innerHTML = '';
 
@@ -530,4 +614,34 @@ export function mountNotebookView(
 
   scroll.appendChild(wrap);
   container.appendChild(scroll);
+
+  let destroyed = false;
+  let cancelRestore: (() => void) | null = null;
+  if (initialState && ((initialState.scrollTop ?? 0) > 0 || Boolean(initialState.anchorText))) {
+    cancelRestore = scheduleScrollRestore(
+      scroll,
+      () => {
+        scroll.scrollTop = computeRestoredScrollTop(scroll, wrap, initialState);
+        scroll.scrollLeft = initialState.scrollLeft ?? 0;
+      },
+      () => destroyed,
+      [80, 240],
+    );
+  }
+
+  return {
+    getViewState: () => {
+      const maxScroll = Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+      return {
+        scrollTop: scroll.scrollTop,
+        scrollLeft: scroll.scrollLeft,
+        scrollRatio: maxScroll > 0 ? scroll.scrollTop / maxScroll : 0,
+        ...captureTextAnchor(scroll, wrap),
+      };
+    },
+    destroy: () => {
+      destroyed = true;
+      cancelRestore?.();
+    },
+  };
 }

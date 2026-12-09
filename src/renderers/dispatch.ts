@@ -1,6 +1,7 @@
 import type { FileKind, FilePreviewPayload, SpreadsheetPayload } from '../../server/types.js';
 import { base64ToUint8Array, type McpAppBridge } from '../mcp-bridge.js';
 import { escapeHtml, formatBytes } from '../utils.js';
+import type { AudioVideoViewState, MediaViewState, TabViewState } from '../view-state.js';
 import { mountCodeView, renderCodeLinesInto } from './code.js';
 import { mountDocxPreview } from './docx.js';
 import { mountMarkdownView } from './markdown.js';
@@ -35,6 +36,7 @@ export interface RenderableTab {
   svgSource: boolean;
   forceHex: boolean;
   showToc: boolean;
+  viewState?: TabViewState;
 }
 
 export interface RenderDispatchContext {
@@ -55,6 +57,7 @@ export interface RenderDispatchContext {
 export interface RenderMountResult {
   cleanup?: () => void;
   focusFind?: () => void;
+  getViewState?: () => TabViewState | undefined;
 }
 
 async function ensureBinaryLoaded(
@@ -130,16 +133,17 @@ export async function mountFileTab(
 
   // 1. Hex / Binary
   if (tab.forceHex || cur.kind === 'binary') {
-    if (!cur.hexSlice && !tab.isLocalDrop) {
+    const savedHexOffset = tab.viewState?.hexOffset ?? 0;
+    if ((!cur.hexSlice || (savedHexOffset > 0 && cur.hexSlice.offset !== savedHexOffset)) && !tab.isLocalDrop) {
       const res = await bridge.callTool<{ hexSlice: FilePreviewPayload['hexSlice'] }>(
         'app_read_hex_slice',
-        { filePath: tab.path, offset: 0 },
+        { filePath: tab.path, offset: savedHexOffset },
       );
       if (!ctx.isStillActive()) return {};
       cur.hexSlice = res.hexSlice;
     }
     if (cur.hexSlice) {
-      mountHexView(
+      const hexRes = mountHexView(
         contentHost,
         subbar,
         cur.hexSlice,
@@ -151,17 +155,21 @@ export async function mountFileTab(
               }>('app_read_hex_slice', { filePath: tab.path, offset });
               return res.hexSlice;
             },
+        tab.viewState,
       );
-      return {};
+      return { getViewState: hexRes.getViewState };
     }
   }
 
   // 2. Markdown
   if (cur.kind === 'markdown') {
     const mdText = cur.text ?? '';
-    mountMarkdownView(contentHost, subbar, mdText, {
+    const explicitLine = cur.initialLine;
+    cur.initialLine = undefined;
+    const mdRes = mountMarkdownView(contentHost, subbar, mdText, {
       mode: tab.mdMode,
       showToc: tab.showToc,
+      initialState: explicitLine ? undefined : tab.viewState,
       onModeChange: (m) => {
         tab.mdMode = m;
         ctx.onRerender();
@@ -192,11 +200,11 @@ export async function mountFileTab(
         renderCodeLinesInto(el, mdText, 'markdown', {
           wordWrap: true,
           fontSize: ctx.fontSize,
-          highlightLine: cur.initialLine,
+          highlightLine: explicitLine,
         });
       },
     });
-    return {};
+    return { cleanup: mdRes.destroy, getViewState: mdRes.getViewState };
   }
 
   // 3. PDF (mozilla/pdf.js with offline CJK CMaps + TextLayer)
@@ -204,19 +212,35 @@ export async function mountFileTab(
     const bytes = await ensureBinaryLoaded(tab, ctx);
     if (!ctx.isStillActive()) return {};
     subbar.style.display = 'flex';
-    const cleanup = await mountPdfView(contentHost, subbar, bytes, cur.initialPage ?? 1, bridge);
-    return { cleanup: cleanup.destroy };
+    const explicitPage = cur.initialPage;
+    cur.initialPage = undefined;
+    const pdfRes = await mountPdfView(
+      contentHost,
+      subbar,
+      bytes,
+      explicitPage,
+      bridge,
+      tab.viewState?.pdf,
+    );
+    return {
+      cleanup: pdfRes.destroy,
+      getViewState: () => ({ ...(tab.viewState ?? {}), pdf: pdfRes.getViewState() }),
+    };
   }
 
   // 4. SVG
   if (cur.kind === 'svg') {
     const svgText = cur.text ?? '';
-    const cleanup = mountImageView(contentHost, subbar, {
+    const imgRes = mountImageView(contentHost, subbar, {
       svgText,
       name: cur.name,
       size: cur.size,
       isSvg: true,
       showSvgSource: tab.svgSource,
+      initialState: tab.viewState?.media,
+      initialSourceScroll: tab.viewState
+        ? { scrollTop: tab.viewState.scrollTop, scrollLeft: tab.viewState.scrollLeft }
+        : undefined,
       onToggleSvgSource: () => {
         tab.svgSource = !tab.svgSource;
         ctx.onRerender();
@@ -225,7 +249,17 @@ export async function mountFileTab(
         renderCodeLinesInto(el, svgText, 'xml', { wordWrap: ctx.wordWrap, fontSize: ctx.fontSize });
       },
     });
-    return { cleanup: cleanup.destroy };
+    return {
+      cleanup: imgRes.destroy,
+      getViewState: () => {
+        const sc = imgRes.getScrollState?.();
+        return {
+          ...(tab.viewState ?? {}),
+          ...(sc ? { scrollTop: sc.scrollTop, scrollLeft: sc.scrollLeft } : {}),
+          media: imgRes.getViewState?.() as MediaViewState | undefined,
+        };
+      },
+    };
   }
 
   // 5. Raster Images
@@ -238,12 +272,19 @@ export async function mountFileTab(
         new Blob([bytes.slice()], { type: cur.mimeType || 'image/png' }),
       );
     }
-    const cleanup = mountImageView(contentHost, subbar, {
+    const imgRes = mountImageView(contentHost, subbar, {
       srcUrl: tab.blobUrl,
       name: cur.name,
       size: cur.size,
+      initialState: tab.viewState?.media,
     });
-    return { cleanup: cleanup.destroy };
+    return {
+      cleanup: imgRes.destroy,
+      getViewState: () => ({
+        ...(tab.viewState ?? {}),
+        media: imgRes.getViewState?.() as MediaViewState | undefined,
+      }),
+    };
   }
 
   // 6. Audio / Video
@@ -254,27 +295,47 @@ export async function mountFileTab(
     if (!tab.blobUrl) {
       tab.blobUrl = URL.createObjectURL(new Blob([bytes.slice()], { type: cur.mimeType }));
     }
-    const cleanup = mountAudioVideoView(contentHost, subbar, {
+    const avRes = mountAudioVideoView(contentHost, subbar, {
       kind: cur.kind,
       blobUrl: tab.blobUrl,
       name: cur.name,
       mimeType: cur.mimeType,
       size: cur.size,
+      initialState: tab.viewState?.av,
     });
-    return { cleanup: cleanup.destroy };
+    return {
+      cleanup: avRes.destroy,
+      getViewState: () => ({
+        ...(tab.viewState ?? {}),
+        av: avRes.getViewState?.() as AudioVideoViewState | undefined,
+      }),
+    };
   }
 
   // 7. DOCX (VolodymyrBaydalka/docxjs `docx-preview` + Mammoth semantic HTML fallback)
   if (cur.kind === 'docx') {
     if (cur.docxHtml !== undefined && !cur.base64 && !cur.needsFetch && !tab.rawBytes) {
       mountDocxView(contentHost, subbar, cur.docxHtml, cur.docxWarnings, openExternal);
-      return {};
+      const sc = contentHost.querySelector<HTMLElement>('.fp-scroll-area');
+      if (sc && tab.viewState?.scrollTop) {
+        sc.scrollTop = tab.viewState.scrollTop;
+        requestAnimationFrame(() => {
+          sc.scrollTop = tab.viewState?.scrollTop ?? 0;
+        });
+      }
+      return {
+        getViewState: () => ({
+          scrollTop: sc?.scrollTop ?? 0,
+          scrollLeft: sc?.scrollLeft ?? 0,
+        }),
+      };
     }
     const bytes = await ensureBinaryLoaded(tab, ctx);
     if (!ctx.isStillActive()) return {};
     subbar.style.display = 'flex';
-    const cleanup = await mountDocxPreview(contentHost, subbar, bytes, {
+    const docxRes = await mountDocxPreview(contentHost, subbar, bytes, {
       fileName: cur.name,
+      initialState: tab.viewState?.docx,
       onOpenLink: openExternal,
       onToast: ctx.onToast,
       onLoadFallbackHtml:
@@ -288,12 +349,15 @@ export async function mountFileTab(
               return { html: res.html ?? '', warnings: res.warnings ?? [] };
             },
     });
-    return { cleanup: cleanup.destroy };
+    return {
+      cleanup: docxRes.destroy,
+      getViewState: () => ({ ...(tab.viewState ?? {}), docx: docxRes.getViewState() }),
+    };
   }
 
   // 8. Spreadsheets
   if (cur.kind === 'spreadsheet' && cur.spreadsheet) {
-    mountSpreadsheetView(
+    const sheetRes = mountSpreadsheetView(
       contentHost,
       subbar,
       cur.spreadsheet,
@@ -307,22 +371,48 @@ export async function mountFileTab(
         return res.spreadsheet;
       },
       ctx.onToast,
+      tab.viewState?.spreadsheet,
     );
-    return {};
+    return {
+      cleanup: sheetRes.destroy,
+      getViewState: () => ({ ...(tab.viewState ?? {}), spreadsheet: sheetRes.getViewState() }),
+    };
   }
 
   // 9. PPTX (`501351981/pptx-preview` visual renderer + structured XML slide outline fallback)
   if (cur.kind === 'pptx') {
+    const explicitSlide = cur.initialPage;
+    cur.initialPage = undefined;
     if (!cur.base64 && !cur.needsFetch && !tab.rawBytes && cur.pptxSlides) {
-      const cleanup = mountPptxView(contentHost, subbar, cur.pptxSlides, cur.initialPage ?? 1);
-      return { cleanup: cleanup.destroy };
+      const startSlide = explicitSlide ?? ((tab.viewState?.pptx?.slideIndex ?? 0) + 1);
+      const outlineRes = mountPptxView(contentHost, subbar, cur.pptxSlides, startSlide, {
+        initialScrollTop: explicitSlide ? undefined : tab.viewState?.pptx?.scrollTop,
+      });
+      return {
+        cleanup: outlineRes.destroy,
+        getViewState: () => ({
+          ...(tab.viewState ?? {}),
+          pptx: {
+            viewMode: 'outline',
+            slideIndex: outlineRes.getCurrentIndex(),
+            zoomMode: tab.viewState?.pptx?.zoomMode ?? 'fit-window',
+            manualScale: tab.viewState?.pptx?.manualScale ?? 1.0,
+            filmstripOpen: tab.viewState?.pptx?.filmstripOpen ?? true,
+            filmstripUserToggled: tab.viewState?.pptx?.filmstripUserToggled ?? false,
+            showNotes: tab.viewState?.pptx?.showNotes ?? false,
+            scrollTop: outlineRes.getScrollTop(),
+            scrollLeft: 0,
+          },
+        }),
+      };
     }
     const bytes = await ensureBinaryLoaded(tab, ctx);
     if (!ctx.isStillActive()) return {};
     subbar.style.display = 'flex';
-    const cleanup = await mountPptxPreview(contentHost, subbar, bytes, {
+    const pptxRes = await mountPptxPreview(contentHost, subbar, bytes, {
       fileName: cur.name,
-      initialSlide: cur.initialPage ?? 1,
+      initialSlide: explicitSlide,
+      initialState: tab.viewState?.pptx,
       fallbackSlides: cur.pptxSlides,
       onAskSlide: ctx.onAskSlide,
       onToast: ctx.onToast,
@@ -338,42 +428,56 @@ export async function mountFileTab(
               return slides;
             },
     });
-    return { cleanup: cleanup.destroy };
+    return {
+      cleanup: pptxRes.destroy,
+      getViewState: () => ({ ...(tab.viewState ?? {}), pptx: pptxRes.getViewState() }),
+    };
   }
 
   // 10. Jupyter Notebook
   if (cur.kind === 'notebook' && cur.notebook) {
-    mountNotebookView(contentHost, subbar, cur.notebook, openExternal);
-    return {};
+    const nbRes = mountNotebookView(contentHost, subbar, cur.notebook, openExternal, tab.viewState);
+    return { cleanup: nbRes.destroy, getViewState: nbRes.getViewState };
   }
 
   // 11. Archive (ZIP)
   if (cur.kind === 'archive' && cur.archive) {
-    mountArchiveView(contentHost, subbar, cur.archive, async (entryPath) => {
-      const res = await bridge.callTool<{
-        entry: {
-          entryPath: string;
-          name: string;
-          kind: FileKind;
-          language?: string;
-          mimeType: string;
-          size: number;
-          text?: string;
-          base64?: string;
-          warning?: string;
-        };
-      }>('app_read_archive_entry', { archivePath: tab.path, entryPath });
-      return res.entry;
-    });
-    return {};
+    const arcRes = mountArchiveView(
+      contentHost,
+      subbar,
+      cur.archive,
+      async (entryPath) => {
+        const res = await bridge.callTool<{
+          entry: {
+            entryPath: string;
+            name: string;
+            kind: FileKind;
+            language?: string;
+            mimeType: string;
+            size: number;
+            text?: string;
+            base64?: string;
+            warning?: string;
+          };
+        }>('app_read_archive_entry', { archivePath: tab.path, entryPath });
+        return res.entry;
+      },
+      tab.viewState?.archive,
+    );
+    return {
+      getViewState: () => ({ ...(tab.viewState ?? {}), archive: arcRes.getViewState() }),
+    };
   }
 
   // 12. HTML
   if (cur.kind === 'html') {
     const htmlText = cur.text ?? '';
-    mountHtmlView(contentHost, subbar, {
+    const explicitLine = cur.initialLine;
+    cur.initialLine = undefined;
+    const htmlRes = mountHtmlView(contentHost, subbar, {
       htmlText,
       mode: tab.htmlMode,
+      initialState: explicitLine ? undefined : tab.viewState,
       onModeChange: (m) => {
         tab.htmlMode = m;
         ctx.onRerender();
@@ -382,21 +486,24 @@ export async function mountFileTab(
         renderCodeLinesInto(el, htmlText, 'xml', {
           wordWrap: ctx.wordWrap,
           fontSize: ctx.fontSize,
-          highlightLine: cur.initialLine,
+          highlightLine: explicitLine,
         });
       },
     });
-    return {};
+    return { cleanup: htmlRes.destroy, getViewState: htmlRes.getViewState };
   }
 
   // 13. JSON / YAML Tree
   if ((cur.kind === 'json' || cur.kind === 'yaml') && cur.structuredData !== undefined) {
     const rawText = cur.text ?? '';
-    mountTreeView(contentHost, subbar, {
+    const explicitLine = cur.initialLine;
+    cur.initialLine = undefined;
+    const treeRes = mountTreeView(contentHost, subbar, {
       data: cur.structuredData,
       rawText,
       language: cur.language ?? cur.kind,
       mode: tab.treeMode,
+      initialState: explicitLine ? undefined : tab.viewState,
       onModeChange: (m) => {
         tab.treeMode = m;
         ctx.onRerender();
@@ -405,22 +512,25 @@ export async function mountFileTab(
         renderCodeLinesInto(el, rawText, cur.language ?? cur.kind, {
           wordWrap: ctx.wordWrap,
           fontSize: ctx.fontSize,
-          highlightLine: cur.initialLine,
+          highlightLine: explicitLine,
         });
       },
       onToast: ctx.onToast,
     });
-    return {};
+    return { cleanup: treeRes.destroy, getViewState: treeRes.getViewState };
   }
 
   // 14. Code / Plain Text
   const codeText = cur.text ?? '';
+  const explicitLine = cur.initialLine;
+  cur.initialLine = undefined;
   const ctrl = mountCodeView(contentHost, subbar, {
     text: codeText,
     language: cur.language,
     wordWrap: ctx.wordWrap,
     fontSize: ctx.fontSize,
-    highlightLine: cur.initialLine,
+    highlightLine: explicitLine,
+    initialState: explicitLine ? undefined : tab.viewState,
     truncated: cur.textTruncated,
     totalBytes: cur.size,
     loadedBytes: cur.textBytesLoaded ?? codeText.length,
@@ -449,5 +559,9 @@ export async function mountFileTab(
         },
     onToast: ctx.onToast,
   });
-  return { focusFind: ctrl.focusFind };
+  return {
+    cleanup: ctrl.destroy,
+    focusFind: ctrl.focusFind,
+    getViewState: ctrl.getViewState,
+  };
 }

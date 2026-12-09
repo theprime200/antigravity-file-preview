@@ -1,4 +1,5 @@
 import { copyToClipboard, escapeHtml, formatBytes, highlightCode } from '../utils.js';
+import { scheduleScrollRestore, type TabViewState } from '../view-state.js';
 
 export interface CodeViewOptions {
   text: string;
@@ -6,6 +7,7 @@ export interface CodeViewOptions {
   wordWrap: boolean;
   fontSize: number;
   highlightLine?: number;
+  initialState?: TabViewState;
   truncated?: boolean;
   totalBytes?: number;
   loadedBytes?: number;
@@ -94,11 +96,13 @@ export function mountCodeView(
   container: HTMLElement,
   subbar: HTMLElement,
   options: CodeViewOptions,
-): { focusFind: () => void } {
+): { focusFind: () => void; getViewState: () => TabViewState; destroy: () => void } {
   let findOpen = false;
   let findQuery = '';
   let marks: HTMLElement[] = [];
   let activeMarkIdx = -1;
+  let destroyed = false;
+  let cancelRestore: (() => void) | null = null;
 
   container.innerHTML = '';
   subbar.innerHTML = '';
@@ -206,6 +210,24 @@ export function mountCodeView(
 
   render();
 
+  if (
+    !options.highlightLine &&
+    options.initialState &&
+    ((options.initialState.scrollTop ?? 0) > 0 || (options.initialState.scrollLeft ?? 0) > 0)
+  ) {
+    const st = options.initialState;
+    cancelRestore = scheduleScrollRestore(
+      scrollArea,
+      () => {
+        const maxT = Math.max(0, scrollArea.scrollHeight - scrollArea.clientHeight);
+        scrollArea.scrollTop = Math.min(maxT, st.scrollTop ?? 0);
+        scrollArea.scrollLeft = st.scrollLeft ?? 0;
+      },
+      () => destroyed,
+      [60],
+    );
+  }
+
   const toggleFind = (show?: boolean) => {
     findOpen = show ?? !findOpen;
     findBar.style.display = findOpen ? 'flex' : 'none';
@@ -255,5 +277,17 @@ export function mountCodeView(
 
   return {
     focusFind: () => toggleFind(true),
+    getViewState: () => {
+      const maxT = Math.max(0, scrollArea.scrollHeight - scrollArea.clientHeight);
+      return {
+        scrollTop: scrollArea.scrollTop,
+        scrollLeft: scrollArea.scrollLeft,
+        scrollRatio: maxT > 0 ? scrollArea.scrollTop / maxT : 0,
+      };
+    },
+    destroy: () => {
+      destroyed = true;
+      cancelRestore?.();
+    },
   };
 }
