@@ -2317,6 +2317,37 @@ html, body {
   background: var(--fp-accent-soft);
   border-color: color-mix(in srgb, var(--fp-accent) 30%, transparent);
 }
+.fp-row-reveal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fp-text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+.fp-row-reveal-btn svg {
+  width: 14px;
+  height: 14px;
+}
+.fp-gen-row:hover .fp-row-reveal-btn,
+.fp-gen-row.active .fp-row-reveal-btn,
+.fp-recent-card:hover .fp-row-reveal-btn,
+.fp-row-reveal-btn:focus-visible {
+  opacity: 1;
+}
+.fp-row-reveal-btn:hover {
+  background: var(--fp-bg);
+  border-color: var(--fp-border);
+  color: var(--fp-accent);
+}
 .fp-gen-info {
   flex: 1;
   min-width: 0;

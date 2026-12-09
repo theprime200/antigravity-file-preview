@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 export interface LaunchWindowResult {
   ok: boolean;
@@ -107,19 +107,52 @@ export function openStandaloneAppWindow(
 }
 
 /**
- * Reveal a conversation-scoped file in the OS file manager (Explorer / Finder / xdg-open).
+ * Reveal a conversation-scoped file in the OS file manager (Windows File Explorer / macOS Finder / Linux file manager).
  */
 export function revealFileInOs(filePath: string): { ok: boolean; error?: string } {
   try {
+    const absPath = resolve(filePath);
     if (process.platform === 'win32') {
-      spawnDetached('explorer.exe', [`/select,${filePath}`]);
-      return { ok: true };
+      const winPath = absPath.replace(/\//g, '\\').replace(/"/g, '');
+      if (existsSync(winPath)) {
+        // Use windowsVerbatimArguments so Node does NOT wrap `/select,` inside quotes
+        // (which breaks Windows explorer.exe when paths contain spaces, commas, or parentheses).
+        const child = spawn('explorer.exe', [`/select,"${winPath}"`], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+          windowsVerbatimArguments: true,
+        });
+        child.on('error', () => {
+          // non-fatal background launch error
+        });
+        child.unref();
+        return { ok: true };
+      }
+      const parentDir = dirname(winPath);
+      if (existsSync(parentDir)) {
+        spawnDetached('explorer.exe', [parentDir]);
+        return { ok: true };
+      }
+      return { ok: false, error: '文件或所在目录不存在' };
     }
     if (process.platform === 'darwin') {
-      spawnDetached('open', ['-R', filePath]);
-      return { ok: true };
+      if (existsSync(absPath)) {
+        spawnDetached('open', ['-R', absPath]);
+        return { ok: true };
+      }
+      const parentDir = dirname(absPath);
+      if (existsSync(parentDir)) {
+        spawnDetached('open', [parentDir]);
+        return { ok: true };
+      }
+      return { ok: false, error: '文件或所在目录不存在' };
     }
-    spawnDetached('xdg-open', [dirname(filePath)]);
+    const parentDir = dirname(absPath);
+    if (!existsSync(parentDir)) {
+      return { ok: false, error: '文件所在目录不存在' };
+    }
+    spawnDetached('xdg-open', [parentDir]);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };

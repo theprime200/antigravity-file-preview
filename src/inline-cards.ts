@@ -54,6 +54,7 @@ export function mountInlineCardsSurface(
           <span class="fp-badge" id="fp-drawer-badge"></span>
           <span class="fp-inline-drawer-name" id="fp-drawer-name"></span>
           <button class="fp-icon-btn" id="fp-drawer-tall" title="切换预览高度">放大</button>
+          <button class="fp-icon-btn" id="fp-drawer-reveal" title="在文件资源管理器中显示该文件">定位</button>
           <button class="fp-icon-btn" id="fp-drawer-pane" title="发送到右侧侧边大窗口">侧边大窗</button>
           <button class="fp-icon-btn" id="fp-drawer-ask" style="display:none" title="向 AI 询问当前文件">问 AI</button>
           <button class="fp-icon-btn" id="fp-drawer-close" title="收起预览">收起</button>
@@ -71,6 +72,7 @@ export function mountInlineCardsSurface(
   const elBadge = rootEl.querySelector<HTMLElement>('#fp-drawer-badge')!;
   const elName = rootEl.querySelector<HTMLElement>('#fp-drawer-name')!;
   const elBtnTall = rootEl.querySelector<HTMLButtonElement>('#fp-drawer-tall')!;
+  const elBtnReveal = rootEl.querySelector<HTMLButtonElement>('#fp-drawer-reveal')!;
   const elBtnPane = rootEl.querySelector<HTMLButtonElement>('#fp-drawer-pane')!;
   const elBtnAsk = rootEl.querySelector<HTMLButtonElement>('#fp-drawer-ask')!;
   const elBtnClose = rootEl.querySelector<HTMLButtonElement>('#fp-drawer-close')!;
@@ -239,6 +241,12 @@ export function mountInlineCardsSurface(
     disposeView();
     elDrawer.style.display = 'none';
     renderGrid();
+  };
+
+  elBtnReveal.onclick = async () => {
+    if (!activeTab) return;
+    const ok = await bridge.revealInFileManager(activeTab.path);
+    toast(ok ? `已在文件资源管理器中定位 ${activeTab.name}` : '无法在文件资源管理器中显示该文件');
   };
 
   elBtnPane.onclick = async () => {

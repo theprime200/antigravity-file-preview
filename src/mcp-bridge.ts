@@ -192,7 +192,7 @@ export class McpAppBridge {
     }
 
     // 3. MCP App iframe mode
-    const app = new App({ name: 'File Preview Studio', version: '2.8.0' }, {});
+    const app = new App({ name: 'File Preview Studio', version: '2.8.1' }, {});
     this.app = app;
     this.mode = 'mcp';
 
@@ -718,9 +718,13 @@ export class McpAppBridge {
   }
 
   async revealInFileManager(filePath: string): Promise<boolean> {
-    if (!this.connected || this.mode !== 'sidecar') return false;
+    if (!this.connected) return false;
     try {
-      const res = await this.postSidecarJson<{ ok?: boolean }>('/api/reveal-file', { filePath });
+      if (this.mode === 'sidecar') {
+        const res = await this.postSidecarJson<{ ok?: boolean }>('/api/reveal-file', { filePath });
+        return Boolean(res?.ok);
+      }
+      const res = await this.callTool<{ ok?: boolean }>('app_reveal_file', { filePath });
       return Boolean(res?.ok);
     } catch {
       return false;

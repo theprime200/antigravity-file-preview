@@ -97,6 +97,21 @@ let elStatusLeft!: HTMLElement;
 let elStatusRight!: HTMLElement;
 let elToast!: HTMLElement;
 
+const FOLDER_REVEAL_SVG = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 4.2A1.3 1.3 0 0 1 3.1 2.9h2.7l1.3 1.3h5.8a1.3 1.3 0 0 1 1.3 1.3v6.2a1.3 1.3 0 0 1-1.3 1.3H3.1a1.3 1.3 0 0 1-1.3-1.3V4.2Z"/></svg>`;
+
+async function revealInExplorerWithToast(filePath: string, fileName?: string): Promise<void> {
+  if (!bridge.isConnected()) {
+    showToast('当前视图未连接到本地插件服务');
+    return;
+  }
+  const ok = await bridge.revealInFileManager(filePath);
+  if (ok) {
+    showToast(`已在文件资源管理器中定位 ${fileName || filePath.split(/[\\/]/).pop() || ''}`);
+  } else {
+    showToast('无法在文件资源管理器中显示该文件');
+  }
+}
+
 function showToast(msg: string): void {
   if (!elToast) return;
   elToast.textContent = msg;
@@ -569,6 +584,18 @@ function renderSidebar(): void {
         </div>
       </div>
     `;
+    if (bridge.isConnected()) {
+      const revealBtn = document.createElement('button');
+      revealBtn.type = 'button';
+      revealBtn.className = 'fp-row-reveal-btn';
+      revealBtn.title = '在文件资源管理器中显示';
+      revealBtn.innerHTML = FOLDER_REVEAL_SVG;
+      revealBtn.onclick = (e) => {
+        e.stopPropagation();
+        void revealInExplorerWithToast(gf.path, gf.name);
+      };
+      row.appendChild(revealBtn);
+    }
     row.onclick = () => {
       void openConversationFile(gf.path, { forceReload: true });
       if (window.innerWidth < 960) {
@@ -748,18 +775,16 @@ function renderToolbar(): void {
     elToolbarActions.appendChild(qaBtn);
   }
 
-  if (bridge.isConnected() && tab.payload.fileUrl) {
-    if (bridge.isStandaloneWindow()) {
-      const revealBtn = document.createElement('button');
-      revealBtn.className = 'fp-icon-btn';
-      revealBtn.title = '在系统文件管理器中定位该文件';
-      revealBtn.textContent = '定位';
-      revealBtn.onclick = async () => {
-        const ok = await bridge.revealInFileManager(tab.path);
-        if (!ok) showToast('无法在文件管理器中定位该文件');
-      };
-      elToolbarActions.appendChild(revealBtn);
-    } else {
+  if (bridge.isConnected() && tab.path) {
+    const revealBtn = document.createElement('button');
+    revealBtn.className = 'fp-icon-btn';
+    revealBtn.id = 'btn-reveal-explorer';
+    revealBtn.title = '在文件资源管理器中显示该文件 (Alt+E)';
+    revealBtn.innerHTML = `${FOLDER_REVEAL_SVG}<span>定位</span>`;
+    revealBtn.onclick = () => void revealInExplorerWithToast(tab.path, tab.name);
+    elToolbarActions.appendChild(revealBtn);
+
+    if (!bridge.isStandaloneWindow() && tab.payload.fileUrl) {
       const editBtn = document.createElement('button');
       editBtn.className = 'fp-icon-btn';
       editBtn.title = '在 Antigravity 原生文件视图中打开';
@@ -907,8 +932,10 @@ function renderHomeView(): void {
     const grid = document.createElement('div');
     grid.className = 'fp-recent-list';
     for (const gf of scoped) {
-      const card = document.createElement('button');
+      const card = document.createElement('div');
       card.className = 'fp-recent-card';
+      card.setAttribute('role', 'button');
+      card.tabIndex = 0;
       card.title = gf.path;
       card.innerHTML = `
         <span class="fp-file-row-icon" style="width:18px;height:18px">${iconForKind(gf.kind)}</span>
@@ -917,7 +944,25 @@ function renderHomeView(): void {
           <div class="fp-recent-path">${KIND_LABEL[gf.kind] || gf.kind} · ${formatBytes(gf.size)} · ${relativeTime(gf.recordedAt)}</div>
         </div>
       `;
+      if (bridge.isConnected()) {
+        const revealBtn = document.createElement('button');
+        revealBtn.type = 'button';
+        revealBtn.className = 'fp-row-reveal-btn';
+        revealBtn.title = '在文件资源管理器中显示';
+        revealBtn.innerHTML = FOLDER_REVEAL_SVG;
+        revealBtn.onclick = (e) => {
+          e.stopPropagation();
+          void revealInExplorerWithToast(gf.path, gf.name);
+        };
+        card.appendChild(revealBtn);
+      }
       card.onclick = () => void openConversationFile(gf.path, { forceReload: true });
+      card.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          void openConversationFile(gf.path, { forceReload: true });
+        }
+      };
       grid.appendChild(card);
     }
     home.appendChild(grid);
@@ -1623,6 +1668,14 @@ function bindPaneEvents(): void {
     if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'p' && bridge.canPopOut()) {
       e.preventDefault();
       void handlePopOutWindow();
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'e') {
+      const tab = getActiveTab();
+      if (tab && bridge.isConnected()) {
+        e.preventDefault();
+        void revealInExplorerWithToast(tab.path, tab.name);
+      }
       return;
     }
     const mod = e.ctrlKey || e.metaKey;

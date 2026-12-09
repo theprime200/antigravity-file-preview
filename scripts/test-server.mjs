@@ -176,6 +176,13 @@ try {
     'conv-BBB-222',
   );
   assert.equal(crossSheet.isError, true);
+
+  const crossReveal = await callWithConv(
+    'app_reveal_file',
+    { filePath: fileA2, conversationId: 'conv-AAA-111' },
+    'conv-BBB-222',
+  );
+  assert.equal(crossReveal.isError, true);
   console.log(`✓ Cross-conversation access & spoof attempts HARD-BLOCKED on server`);
 
   // 6. PostToolUse hook writes strictly per conversationId

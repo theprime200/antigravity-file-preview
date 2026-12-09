@@ -37,6 +37,7 @@ import {
   type SideQaModelTier,
   type SideQaProviderKind,
 } from './side-qa.js';
+import { revealFileInOs } from './window-launcher.js';
 
 const APP_URI = 'ui://file-preview/app.html';
 const RESOURCE_MIME = 'text/html;profile=mcp-app';
@@ -111,7 +112,7 @@ let cachedClientWorkspaceDirs: string[] = [];
 const server = new Server(
   {
     name: 'file-preview',
-    version: '2.8.0',
+    version: '2.8.1',
   },
   {
     capabilities: {
@@ -540,6 +541,20 @@ const TOOLS = [
       properties: {
         fileFilterMode: { type: 'string', enum: ['deliverables', 'media', 'all'] },
       },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_reveal_file',
+    title: 'Reveal a conversation file in the OS file manager',
+    description: 'Internal app tool: open Windows File Explorer / macOS Finder and select a file belonging to the current conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        filePath: { type: 'string' },
+        conversationId: { type: 'string' },
+      },
+      required: ['filePath'],
     },
     _meta: APP_ONLY_META,
   },
@@ -1019,6 +1034,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           fileFilterMode: normalizeFilterMode(args.fileFilterMode),
         });
         return okResult('ok', saved as unknown as Record<string, unknown>);
+      }
+
+      case 'app_reveal_file': {
+        const filePath = resolveInputPath(String(args.filePath ?? ''));
+        const denied = assertConversationAccess(conversationId, filePath, artifactsDir);
+        if (denied) return errorResult(denied);
+        const result = revealFileInOs(filePath);
+        if (!result.ok) {
+          return errorResult(result.error || '无法在文件资源管理器中显示该文件');
+        }
+        return okResult('ok', { ok: true, path: filePath });
       }
 
       default:
