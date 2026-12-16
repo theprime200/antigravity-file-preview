@@ -314,6 +314,14 @@ function extractTablesFromSlideXml(xml: string): string[][][] {
   return tables;
 }
 
+function resolveOpcZipTarget(baseDir: string, target: string): string {
+  const cleaned = target.replace(/\\/g, '/').trim();
+  if (cleaned.startsWith('/')) {
+    return posix.normalize(cleaned).replace(/^\/+/, '');
+  }
+  return posix.normalize(posix.join(baseDir, cleaned)).replace(/^\/+/, '');
+}
+
 export async function parsePptxMetadata(filePath: string): Promise<PptxSlide[]> {
   const buf = readFileSync(filePath);
   const zip = await JSZip.loadAsync(buf);
@@ -328,8 +336,7 @@ export async function parsePptxMetadata(filePath: string): Promise<PptxSlide[]> 
     while ((sm = sldIdRe.exec(presXml)) !== null) {
       const target = rels.get(sm[1]);
       if (target) {
-        const norm = posix.normalize(posix.join('ppt', target)).replace(/^\/+/, '');
-        slidePaths.push(norm);
+        slidePaths.push(resolveOpcZipTarget('ppt', target));
       }
     }
   }
@@ -372,7 +379,7 @@ export async function parsePptxMetadata(filePath: string): Promise<PptxSlide[]> 
     if (slideRelsXml) {
       const rels = parseXmlRels(slideRelsXml);
       for (const target of rels.values()) {
-        const resolvedTarget = posix.normalize(posix.join('ppt/slides', target));
+        const resolvedTarget = resolveOpcZipTarget('ppt/slides', target);
         if (/notesSlide\d+\.xml$/i.test(resolvedTarget)) {
           const notesXml = await zip.file(resolvedTarget)?.async('string');
           if (notesXml) {

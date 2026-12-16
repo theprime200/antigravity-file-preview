@@ -34,6 +34,382 @@ const DRAWINGML_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main';
 const RPR_INHERIT_ATTRS = ['sz', 'b', 'i', 'u', 'strike', 'baseline', 'spc', 'kern'] as const;
 const RPR_FILL_TAGS = new Set(['solidFill', 'noFill', 'gradFill', 'blipFill', 'pattFill', 'grpFill']);
 const RPR_FONT_TAGS = ['latin', 'ea', 'cs'] as const;
+const SLIDE_CONTENT_TYPE =
+  'application/vnd.openxmlformats-officedocument.presentationml.slide+xml';
+
+const SUP_START = '\uE001';
+const SUP_END = '\uE002';
+const SUB_START = '\uE003';
+const SUB_END = '\uE004';
+const BASELINE_MARKER_RE = /\uE001([^\uE001-\uE004]+)\uE002|\uE003([^\uE001-\uE004]+)\uE004/g;
+
+/**
+ * Resolve an OOXML OPC relationship target per ECMA-376 Part 2:
+ * - Leading `/` targets are package-root-relative (e.g. `/ppt/slides/slide17.xml` -> `ppt/slides/slide17.xml`)
+ * - Relative targets resolve against `baseDir` (e.g. `slides/slide4.xml` in `ppt` -> `ppt/slides/slide4.xml`)
+ */
+function resolveOpcZipPath(baseDir: string, target: string): string {
+  const cleaned = target.replace(/\\/g, '/').trim();
+  const raw = cleaned.startsWith('/') ? cleaned.slice(1) : `${baseDir}/${cleaned}`;
+  const out: string[] = [];
+  for (const seg of raw.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') out.pop();
+    else out.push(seg);
+  }
+  return out.join('/');
+}
+
+const UNSUPPORTED_PRST_ALIASES: Record<string, string> = {
+  flowChartAlternateProcess: 'roundRect',
+  flowChartDecision: 'diamond',
+  flowChartData: 'parallelogram',
+  flowChartConnector: 'ellipse',
+  flowChartPreparation: 'hexagon',
+  flowChartPredefinedProcess: 'rect',
+  flowChartInternalStorage: 'rect',
+  flowChartDocument: 'rect',
+  flowChartMultidocument: 'rect',
+  flowChartManualOperation: 'trapezoid',
+  flowChartExtract: 'triangle',
+  flowChartMerge: 'triangle',
+};
+
+type CustPathCmd =
+  | { type: 'moveTo' | 'lnTo'; pts: [[number, number]] }
+  | { type: 'cubicBezTo'; pts: [[number, number], [number, number], [number, number]] }
+  | { type: 'close' };
+
+const CUST_GEOM_PRESETS: Record<string, { w: number; h: number; cmds: CustPathCmd[] }> = {
+  // Exact OOXML flowChartDelay (flat left side + semicircular/semi-elliptical right side)
+  flowChartDelay: {
+    w: 10000000,
+    h: 10000000,
+    cmds: [
+      { type: 'moveTo', pts: [[0, 0]] },
+      { type: 'lnTo', pts: [[5000000, 0]] },
+      {
+        type: 'cubicBezTo',
+        pts: [
+          [7761424, 0],
+          [10000000, 2238576],
+          [10000000, 5000000],
+        ],
+      },
+      {
+        type: 'cubicBezTo',
+        pts: [
+          [10000000, 7761424],
+          [7761424, 10000000],
+          [5000000, 10000000],
+        ],
+      },
+      { type: 'lnTo', pts: [[0, 10000000]] },
+      { type: 'close' },
+    ],
+  },
+  // Stadium / pill shape (flowChartTerminator)
+  flowChartTerminator: {
+    w: 10000000,
+    h: 10000000,
+    cmds: [
+      { type: 'moveTo', pts: [[2500000, 0]] },
+      { type: 'lnTo', pts: [[7500000, 0]] },
+      {
+        type: 'cubicBezTo',
+        pts: [
+          [8880712, 0],
+          [10000000, 2238576],
+          [10000000, 5000000],
+        ],
+      },
+      {
+        type: 'cubicBezTo',
+        pts: [
+          [10000000, 7761424],
+          [8880712, 10000000],
+          [7500000, 10000000],
+        ],
+      },
+      { type: 'lnTo', pts: [[2500000, 10000000]] },
+      {
+        type: 'cubicBezTo',
+        pts: [
+          [1119288, 10000000],
+          [0, 7761424],
+          [0, 5000000],
+        ],
+      },
+      {
+        type: 'cubicBezTo',
+        pts: [
+          [0, 2238576],
+          [1119288, 0],
+          [2500000, 0],
+        ],
+      },
+      { type: 'close' },
+    ],
+  },
+};
+
+function buildCustGeomElement(
+  doc: XMLDocument,
+  spec: { w: number; h: number; cmds: CustPathCmd[] },
+): Element {
+  const cust = doc.createElementNS(DRAWINGML_NS, 'a:custGeom');
+  cust.appendChild(doc.createElementNS(DRAWINGML_NS, 'a:avLst'));
+  cust.appendChild(doc.createElementNS(DRAWINGML_NS, 'a:gdLst'));
+  cust.appendChild(doc.createElementNS(DRAWINGML_NS, 'a:ahLst'));
+  cust.appendChild(doc.createElementNS(DRAWINGML_NS, 'a:cxnLst'));
+  const rect = doc.createElementNS(DRAWINGML_NS, 'a:rect');
+  rect.setAttribute('l', '0');
+  rect.setAttribute('t', '0');
+  rect.setAttribute('r', '0');
+  rect.setAttribute('b', '0');
+  cust.appendChild(rect);
+
+  const pathLst = doc.createElementNS(DRAWINGML_NS, 'a:pathLst');
+  const path = doc.createElementNS(DRAWINGML_NS, 'a:path');
+  path.setAttribute('w', String(spec.w));
+  path.setAttribute('h', String(spec.h));
+
+  for (const cmd of spec.cmds) {
+    const el = doc.createElementNS(DRAWINGML_NS, `a:${cmd.type}`);
+    if (cmd.type !== 'close') {
+      for (const [x, y] of cmd.pts) {
+        const pt = doc.createElementNS(DRAWINGML_NS, 'a:pt');
+        pt.setAttribute('x', String(x));
+        pt.setAttribute('y', String(y));
+        el.appendChild(pt);
+      }
+    }
+    path.appendChild(el);
+  }
+  pathLst.appendChild(path);
+  cust.appendChild(pathLst);
+  return cust;
+}
+
+function upgradeUnsupportedShapesInSlide(doc: XMLDocument): boolean {
+  let changed = false;
+  const allElems = Array.from(doc.getElementsByTagName('*'));
+  for (const el of allElems) {
+    if (localTag(el) !== 'prstGeom') continue;
+    const prst = el.getAttribute('prst') || '';
+    if (!prst) continue;
+    const custSpec = CUST_GEOM_PRESETS[prst];
+    if (custSpec && el.parentNode) {
+      el.parentNode.replaceChild(buildCustGeomElement(doc, custSpec), el);
+      changed = true;
+      continue;
+    }
+    const alias = UNSUPPORTED_PRST_ALIASES[prst];
+    if (alias) {
+      el.setAttribute('prst', alias);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function tagBaselineRunsInSlide(doc: XMLDocument): boolean {
+  let changed = false;
+  const allElems = doc.getElementsByTagName('*');
+  for (let i = 0; i < allElems.length; i++) {
+    const el = allElems[i];
+    if (localTag(el) !== 'r' && localTag(el) !== 'fld') continue;
+    const rPr = directChildByLocalName(el, 'rPr');
+    const rawBaseline = rPr?.getAttribute('baseline');
+    if (!rawBaseline) continue;
+    const val = parseInt(rawBaseline, 10);
+    if (!Number.isFinite(val) || Math.abs(val) < 5000) continue;
+    const tEl = directChildByLocalName(el, 't');
+    const txt = tEl?.textContent;
+    if (!tEl || !txt) continue;
+    if (txt.includes(SUP_START) || txt.includes(SUB_START)) continue;
+    tEl.textContent =
+      val > 0 ? `${SUP_START}${txt}${SUP_END}` : `${SUB_START}${txt}${SUB_END}`;
+    changed = true;
+  }
+  return changed;
+}
+
+function upgradeBaselineMarkersInDom(root: HTMLElement): void {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const targets: Text[] = [];
+  let node: Node | null;
+  while ((node = walker.nextNode())) {
+    const v = node.nodeValue;
+    if (v && (v.includes(SUP_START) || v.includes(SUB_START))) {
+      targets.push(node as Text);
+    }
+  }
+  for (const textNode of targets) {
+    const raw = textNode.nodeValue || '';
+    const frag = document.createDocumentFragment();
+    let lastIdx = 0;
+    BASELINE_MARKER_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = BASELINE_MARKER_RE.exec(raw)) !== null) {
+      if (m.index > lastIdx) {
+        frag.appendChild(document.createTextNode(raw.slice(lastIdx, m.index)));
+      }
+      const isSup = m[1] !== undefined;
+      const el = document.createElement(isSup ? 'sup' : 'sub');
+      el.className = isSup ? 'fp-pptx-sup' : 'fp-pptx-sub';
+      el.textContent = (isSup ? m[1] : m[2]) || '';
+      frag.appendChild(el);
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastIdx < raw.length) {
+      frag.appendChild(document.createTextNode(raw.slice(lastIdx)));
+    }
+    textNode.parentNode?.replaceChild(frag, textNode);
+  }
+}
+
+/**
+ * Canonicalize slides inside the in-memory PPTX ZIP strictly according to
+ * `ppt/presentation.xml` `<p:sldIdLst>` order (ECMA-376 standard).
+ *
+ * Fixes upstream `pptx-preview` bug where slides are loaded from `[Content_Types].xml`
+ * and sorted by filename integer (`slide1`, `slide2`, ..., `slide17`), which causes
+ * inserted/reordered slides (like `slide17.xml` placed at Slide 4) to appear on the
+ * wrong page and shifts all subsequent slide numbers out of sync with PowerPoint.
+ */
+async function canonicalizeSlideOrder(
+  zip: JSZip,
+  parser: DOMParser,
+  serializer: XMLSerializer,
+): Promise<boolean> {
+  const presEntry = zip.file('ppt/presentation.xml');
+  const relsEntry = zip.file('ppt/_rels/presentation.xml.rels');
+  const ctEntry = zip.file('[Content_Types].xml');
+  if (!presEntry || !relsEntry || !ctEntry) return false;
+
+  const presXml = await presEntry.async('string');
+  const relsXml = await relsEntry.async('string');
+  const ctXml = await ctEntry.async('string');
+
+  const presDoc = parser.parseFromString(presXml, 'application/xml');
+  const relsDoc = parser.parseFromString(relsXml, 'application/xml');
+  const ctDoc = parser.parseFromString(ctXml, 'application/xml');
+  if (
+    presDoc.querySelector('parsererror') ||
+    relsDoc.querySelector('parsererror') ||
+    ctDoc.querySelector('parsererror')
+  ) {
+    return false;
+  }
+
+  // Map rId -> Relationship element & resolved zip path
+  const relById = new Map<string, { el: Element; zipPath: string }>();
+  const relEls = Array.from(relsDoc.getElementsByTagName('*')).filter(
+    (el) => localTag(el) === 'Relationship',
+  );
+  for (const rel of relEls) {
+    const id = rel.getAttribute('Id') || '';
+    const target = rel.getAttribute('Target') || '';
+    if (id && target) {
+      relById.set(id, { el: rel, zipPath: resolveOpcZipPath('ppt', target) });
+    }
+  }
+
+  // Read authoritative PowerPoint slide order from <p:sldIdLst> -> <p:sldId r:id="..."/>
+  const orderedSlides: Array<{ rid: string; origZipPath: string; relEl: Element }> = [];
+  const presElems = Array.from(presDoc.getElementsByTagName('*'));
+  for (const el of presElems) {
+    if (localTag(el) !== 'sldId') continue;
+    const rid =
+      el.getAttribute('r:id') ||
+      el.getAttributeNS(
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
+        'id',
+      ) ||
+      '';
+    if (!rid) continue;
+    const hit = relById.get(rid);
+    if (!hit) continue;
+    if (!zip.file(hit.zipPath)) continue;
+    orderedSlides.push({ rid, origZipPath: hit.zipPath, relEl: hit.el });
+  }
+
+  if (orderedSlides.length === 0) return false;
+
+  // Check whether existing ZIP slide filenames + Content_Types already match canonical 1..N order
+  const ctOverrides = Array.from(ctDoc.getElementsByTagName('*')).filter(
+    (el) =>
+      localTag(el) === 'Override' &&
+      el.getAttribute('ContentType') === SLIDE_CONTENT_TYPE,
+  );
+  const alreadyCanonical =
+    ctOverrides.length === orderedSlides.length &&
+    orderedSlides.every((item, idx) => {
+      const expected = `ppt/slides/slide${idx + 1}.xml`;
+      return (
+        item.origZipPath.toLowerCase() === expected &&
+        (ctOverrides[idx]?.getAttribute('PartName') || '').toLowerCase() === `/${expected}`
+      );
+    });
+
+  if (alreadyCanonical) return false;
+
+  // Read every ordered slide XML + its companion _rels file BEFORE modifying the ZIP
+  const loadedSlides: Array<{
+    slideXml: string;
+    slideRelsXml: string | null;
+    relEl: Element;
+  }> = [];
+  for (const item of orderedSlides) {
+    const slideXml = await zip.file(item.origZipPath)!.async('string');
+    const lastSlash = item.origZipPath.lastIndexOf('/');
+    const slideDir = lastSlash >= 0 ? item.origZipPath.slice(0, lastSlash) : 'ppt/slides';
+    const slideFile = lastSlash >= 0 ? item.origZipPath.slice(lastSlash + 1) : item.origZipPath;
+    const relsPath = `${slideDir}/_rels/${slideFile}.rels`;
+    const slideRelsXml = (await zip.file(relsPath)?.async('string')) ?? null;
+    loadedSlides.push({ slideXml, slideRelsXml, relEl: item.relEl });
+  }
+
+  // Remove old slide XMLs & slide rels (also cleans any unreferenced orphaned slides)
+  for (const key of Object.keys(zip.files)) {
+    if (
+      /^ppt\/slides\/slide\d+\.xml$/i.test(key) ||
+      /^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/i.test(key)
+    ) {
+      zip.remove(key);
+    }
+  }
+
+  // Write canonical 1..N slides & update presentation.xml.rels Targets
+  for (let i = 0; i < loadedSlides.length; i++) {
+    const num = i + 1;
+    const newSlidePath = `ppt/slides/slide${num}.xml`;
+    const newRelsPath = `ppt/slides/_rels/slide${num}.xml.rels`;
+    zip.file(newSlidePath, loadedSlides[i].slideXml);
+    if (loadedSlides[i].slideRelsXml !== null) {
+      zip.file(newRelsPath, loadedSlides[i].slideRelsXml!);
+    }
+    loadedSlides[i].relEl.setAttribute('Target', `slides/slide${num}.xml`);
+  }
+
+  // Rebuild slide <Override> entries in [Content_Types].xml in exact 1..N order
+  const ctRoot = ctDoc.documentElement;
+  const ctNs = ctRoot.namespaceURI || 'http://schemas.openxmlformats.org/package/2006/content-types';
+  for (const ov of ctOverrides) {
+    ov.parentNode?.removeChild(ov);
+  }
+  for (let i = 0; i < loadedSlides.length; i++) {
+    const ov = ctDoc.createElementNS(ctNs, 'Override');
+    ov.setAttribute('PartName', `/ppt/slides/slide${i + 1}.xml`);
+    ov.setAttribute('ContentType', SLIDE_CONTENT_TYPE);
+    ctRoot.appendChild(ov);
+  }
+
+  zip.file('ppt/_rels/presentation.xml.rels', serializer.serializeToString(relsDoc));
+  zip.file('[Content_Types].xml', serializer.serializeToString(ctDoc));
+  return true;
+}
 
 function localTag(el: Element): string {
   return el.localName || el.nodeName.split(':').pop() || '';
@@ -155,16 +531,26 @@ function applyDefRPrToRun(doc: XMLDocument, runEl: Element, sources: Element[], 
 }
 
 /**
- * Fix upstream `pptx-preview` limitation where `<a:pPr><a:defRPr>` and `<a:lstStyle>`
- * default run properties (standard output of `python-pptx` `p.font.size/color/bold/name`)
- * are ignored, causing white-on-white invisible text and oversized 18pt fallback fonts.
+ * Pre-normalize an in-memory PPTX package before handing it to `pptx-preview`:
+ * 1. Canonicalize slide filenames strictly according to `ppt/presentation.xml` `<p:sldIdLst>`
+ *    (so inserted/reordered slides match PowerPoint's real slide order & page numbers 1:1).
+ * 2. Propagate `<a:pPr><a:defRPr>` & `<a:lstStyle>` onto `<a:r><a:rPr>` (fixes white-on-white
+ *    invisible text & 18pt fallback fonts in `python-pptx` shapes).
+ * 3. Convert unsupported OOXML preset geometries (e.g. `flowChartDelay`, `flowChartTerminator`)
+ *    into exact `<a:custGeom>` paths so cover/TOC/diagram shapes never vanish.
+ * 4. Tag native OOXML `<a:rPr baseline="...">` superscripts/subscripts so they render as real
+ *    `<sup>`/`<sub>` elements after `pptx-preview` builds the DOM.
  */
-async function normalizePptxDefRPr(pptxBytes: Uint8Array): Promise<ArrayBuffer> {
+async function normalizePptxPackage(pptxBytes: Uint8Array): Promise<ArrayBuffer> {
   try {
     const zip = await JSZip.loadAsync(pptxBytes);
     const parser = new DOMParser();
     const serializer = new XMLSerializer();
     let anyModified = false;
+
+    if (await canonicalizeSlideOrder(zip, parser, serializer)) {
+      anyModified = true;
+    }
 
     const slideFiles = Object.keys(zip.files).filter((k) =>
       /^ppt\/slides\/slide\d+\.xml$/i.test(k),
@@ -174,7 +560,12 @@ async function normalizePptxDefRPr(pptxBytes: Uint8Array): Promise<ArrayBuffer> 
       const entry = zip.file(path);
       if (!entry) continue;
       const xmlText = await entry.async('string');
-      if (!xmlText.includes('defRPr') && !xmlText.includes('fontRef')) continue;
+      const needsWork =
+        xmlText.includes('defRPr') ||
+        xmlText.includes('fontRef') ||
+        xmlText.includes('baseline=') ||
+        xmlText.includes('flowChart');
+      if (!needsWork) continue;
 
       const doc = parser.parseFromString(xmlText, 'application/xml');
       if (doc.querySelector('parsererror')) continue;
@@ -212,6 +603,13 @@ async function normalizePptxDefRPr(pptxBytes: Uint8Array): Promise<ArrayBuffer> 
             }
           }
         }
+      }
+
+      if (upgradeUnsupportedShapesInSlide(doc)) {
+        fileModified = true;
+      }
+      if (tagBaselineRunsInSlide(doc)) {
+        fileModified = true;
       }
 
       if (fileModified) {
@@ -356,7 +754,7 @@ export async function mountPptxPreview(
   const ensureSlidesRendered = async (): Promise<boolean> => {
     if (renderedSlides.length > 0) return true;
 
-    const normalizedBuf = await normalizePptxDefRPr(pptxBytes);
+    const normalizedBuf = await normalizePptxPackage(pptxBytes);
     if (destroyed) return false;
 
     offscreenHost = document.createElement('div');
@@ -384,6 +782,7 @@ export async function mountPptxPreview(
 
     // Detach each slide wrapper into clean reusable nodes (remove library margin/scroll artifacts)
     renderedSlides = wrappers.map((w, idx) => {
+      upgradeBaselineMarkersInDom(w);
       w.style.margin = '0';
       w.style.position = 'relative';
       w.style.top = '0';
