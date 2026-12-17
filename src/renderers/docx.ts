@@ -6,6 +6,7 @@ import {
   scheduleScrollRestore,
   type DocxViewState,
 } from '../view-state.js';
+import { preprocessDocxForPreview } from './docx-preprocess.js';
 import { mountDocxView } from './office.js';
 
 export interface DocxPreviewOptions {
@@ -217,14 +218,20 @@ export async function mountDocxPreview(
       container.innerHTML = '';
       container.appendChild(scrollArea);
 
-      await renderAsync(docxBytes.slice().buffer, bodyHost, styleHost, {
+      const { buffer: preparedBuffer, meta: docMeta } = await preprocessDocxForPreview(docxBytes);
+      if (destroyed || mode !== 'native') return;
+
+      await renderAsync(preparedBuffer, bodyHost, styleHost, {
         className: 'fp-docx',
         inWrapper: true,
         ignoreWidth: false,
         ignoreHeight: false,
         ignoreFonts: false,
         breakPages: true,
-        ignoreLastRenderedPageBreak: true,
+        // Respect Word's <w:lastRenderedPageBreak/> AND keep <w:type w:val="continuous"/> sections
+        // flowing seamlessly inside the same page (explicit nextPage/oddPage/evenPage section breaks
+        // are normalized cleanly in preprocessDocxForPreview above).
+        ignoreLastRenderedPageBreak: false,
         // Disable docx-preview's experimental 500ms setTimeout word-spacing tab calculator:
         // it measures getBoundingClientRect() AFTER CSS transform:scale(...) is applied,
         // inflating tab widths by (1 - scale) and causing TOC lines to wrap & justify-explode!
@@ -326,15 +333,59 @@ export async function mountDocxPreview(
       };
       enhanceWordTabStops(bodyHost);
 
-      // Fix docx-preview upstream limitation for full-page `behindDoc="1"` + `<wp:wrapNone/>` cover/background images:
-      // 1) docx-preview wraps `wrapNone` images in `<div style="width:0px;height:0px;position:relative">`, so any
-      //    `max-width:100%` collapses them to 0px and ignores `behindDoc="1"` layering & `relativeFrom="page"` origin.
-      // 2) Promote full-page wrapNone images directly onto their `<section class="fp-docx">` as a true background layer
-      //    (`z-index: 0`) behind all editable textboxes & content (`z-index: 2`).
+      // Collapse tagged empty continuous-section carrier paragraphs (w:line="2" => 0.1pt)
+      // and empty transition <article> wrappers inside multi-article continuous pages,
+      // matching Microsoft Word's zero-height continuous section breaks.
+      const hasVisualContent = (el: HTMLElement): boolean => {
+        if ((el.textContent || '').replace(/[\s\u200B\uFEFF]/g, '').length > 0) return true;
+        return Boolean(el.querySelector('img, svg, table, canvas, math, hr, video, audio, iframe'));
+      };
+      bodyHost.querySelectorAll<HTMLParagraphElement>('section.fp-docx p').forEach((p) => {
+        if (p.style.lineHeight === '0.1pt' && !hasVisualContent(p)) {
+          if (p.querySelector('[id], [name]')) {
+            p.style.height = '0';
+            p.style.minHeight = '0';
+            p.style.margin = '0';
+            p.style.padding = '0';
+            p.style.overflow = 'hidden';
+          } else {
+            p.style.display = 'none';
+          }
+        }
+      });
+
       const pages = bodyHost.querySelectorAll<HTMLElement>('section.fp-docx');
-      pages.forEach((sec) => {
+      pages.forEach((sec, pageIdx) => {
+        // Per ECMA-376 §17.10.6, when titlePg is enabled on section 0 without a `first` header,
+        // page 1 must not fall back to the `default` running header.
+        if (pageIdx === 0 && docMeta.firstSectionSuppressesDefaultHeader) {
+          const hdr = sec.querySelector<HTMLElement>(':scope > header');
+          if (hdr) hdr.style.display = 'none';
+        }
+
+        // Remove completely empty continuous-section <article> shells (e.g. empty 2-col divider
+        // between two full-width elements) so CSS `:last-of-type` still hits the last visible article.
+        const articles = Array.from(sec.querySelectorAll<HTMLElement>(':scope > article'));
+        if (articles.length > 1) {
+          for (const art of articles) {
+            const visibleChild = Array.from(art.children).some((c) => {
+              const he = c as HTMLElement;
+              return he.style.display !== 'none' && hasVisualContent(he);
+            });
+            if (!visibleChild && !hasVisualContent(art) && !art.querySelector('[id], [name]')) {
+              art.remove();
+            }
+          }
+        }
+
+        // Fix docx-preview upstream limitation for full-page `behindDoc="1"` + `<wp:wrapNone/>` cover/background images:
+        // 1) docx-preview wraps `wrapNone` images in `<div style="width:0px;height:0px;position:relative">`, so any
+        //    `max-width:100%` collapses them to 0px and ignores `behindDoc="1"` layering & `relativeFrom="page"` origin.
+        // 2) Promote full-page wrapNone images directly onto their `<section class="fp-docx">` as a true background layer
+        //    (`z-index: 0`) behind all editable textboxes & content (`z-index: 2`).
         const pageW = sec.offsetWidth || 794;
-        const pageH = sec.offsetHeight || 1123;
+        const basePageH = parseFloat(getComputedStyle(sec).minHeight) || sec.offsetHeight || 1123;
+        const pageH = Math.min(sec.offsetHeight || basePageH, basePageH);
         const zeroWraps = Array.from(sec.querySelectorAll<HTMLElement>('div, span')).filter((el) => {
           const sw = el.style.width;
           const sh = el.style.height;
@@ -354,7 +405,7 @@ export async function mountDocxPreview(
               bgLayer.style.top = zw.style.top || '0px';
               img.style.display = 'block';
               img.style.width = img.style.width || `${pageW}px`;
-              img.style.height = img.style.height || `${pageH}px`;
+              img.style.height = img.style.height || `${basePageH}px`;
               bgLayer.appendChild(img);
               sec.insertBefore(bgLayer, sec.firstChild);
             }
@@ -362,8 +413,26 @@ export async function mountDocxPreview(
         }
       });
 
-      infoLabel.textContent =
-        pages.length > 0 ? `Word 排版 · 共 ${pages.length} 节` : 'Word 原始排版';
+      if (pages.length > 1) {
+        infoLabel.textContent = `Word 排版 · 共 ${pages.length} 页`;
+        infoLabel.title = '';
+      } else if (pages.length === 1) {
+        const firstMinH = parseFloat(getComputedStyle(pages[0]).minHeight) || 1123;
+        const isContinuousFlow =
+          !docMeta.hadLastRenderedPageBreak &&
+          (docMeta.continuousTransitions > 0 || pages[0].offsetHeight > firstMinH * 1.25);
+        if (isContinuousFlow) {
+          infoLabel.textContent = 'Word 排版 · 连续视图';
+          infoLabel.title =
+            '该文档未包含 Word 分页缓存，已按连续分节流式无缝排版（经 Word 保存后将自动按真实页码分页）';
+        } else {
+          infoLabel.textContent = 'Word 排版 · 共 1 页';
+          infoLabel.title = '';
+        }
+      } else {
+        infoLabel.textContent = 'Word 原始排版';
+        infoLabel.title = '';
+      }
 
       // Intercept external http(s) links AND internal TOC #bookmark jumps inside the Word document
       bodyHost.addEventListener('click', (e) => {

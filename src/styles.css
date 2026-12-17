@@ -1386,9 +1386,21 @@ html, body {
 }
 .fp-docx-host section.fp-docx > article,
 .fp-docx-host section.fp-docx > header,
-.fp-docx-host section.fp-docx > footer {
+.fp-docx-host section.fp-docx > footer,
+.fp-docx-host section.fp-docx > ol {
   position: relative;
   z-index: 2;
+}
+/* Prevent docx-preview's `section > article { margin-bottom: auto }` from inserting huge flex gaps
+   between consecutive continuous sections on the same page; only push footnotes/footer after the last article. */
+.fp-docx-host section.fp-docx > article {
+  margin-bottom: 0;
+}
+.fp-docx-host section.fp-docx > article:last-of-type {
+  margin-bottom: auto;
+}
+.fp-docx-host section.fp-docx > article[style*="column-count"] table {
+  break-inside: avoid;
 }
 .fp-docx-bg-layer {
   position: absolute;
