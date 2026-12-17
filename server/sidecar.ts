@@ -243,7 +243,13 @@ async function resolveProjectIdForConversation(
   convId: string,
   providedProjectId?: string,
 ): Promise<string | undefined> {
-  if (providedProjectId && providedProjectId.trim()) return providedProjectId.trim();
+  const norm = (v: unknown): string | undefined => {
+    if (typeof v !== 'string') return undefined;
+    const t = v.trim();
+    return !t || t === 'outside-of-project' ? undefined : t;
+  };
+  const explicit = norm(providedProjectId);
+  if (explicit) return explicit;
   const addr = process.env.ANTIGRAVITY_LS_ADDRESS?.trim();
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN?.trim();
   if (addr && csrf) {
@@ -260,9 +266,10 @@ async function resolveProjectIdForConversation(
       });
       if (res.ok) {
         const json = (await res.json()) as any;
-        const pid = json?.conversation?.metadata?.projectId;
-        // Note: if GetConversation succeeded and pid is empty, the conversation is global (outside any project)
-        return typeof pid === 'string' && pid.trim() ? pid.trim() : undefined;
+        const conv =
+          json?.conversation && typeof json.conversation === 'object' ? json.conversation : json;
+        // Note: if GetConversation succeeded and pid is empty or 'outside-of-project', the conversation is global
+        return norm(conv?.metadata?.projectId);
       }
     } catch {
       // fall back to agentapi below
@@ -272,12 +279,12 @@ async function resolveProjectIdForConversation(
     const data = execAgentApi(['get-conversation-metadata', convId]) as any;
     const metaEvent = data?.response?.conversationMetadata || data?.response?.conversation_metadata;
     const meta = metaEvent?.metadata;
-    const resolvedId = meta?.projectId || meta?.project_id || '';
-    if (typeof resolvedId === 'string' && resolvedId.trim()) return resolvedId.trim();
+    const resolvedId = norm(meta?.projectId || meta?.project_id);
+    if (resolvedId) return resolvedId;
   } catch {
     // fall back to process env
   }
-  return process.env.ANTIGRAVITY_PROJECT_ID?.trim() || undefined;
+  return norm(process.env.ANTIGRAVITY_PROJECT_ID);
 }
 
 function getConversationId(url: URL, req: IncomingMessage): string | null {

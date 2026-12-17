@@ -74,6 +74,24 @@ function sanitizeConvId(id: string): string {
   return id.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 128);
 }
 
+function unwrapConversation(res: Record<string, any> | null | undefined): Record<string, any> | null {
+  if (!res || typeof res !== 'object') return null;
+  if (res.conversation && typeof res.conversation === 'object') {
+    return res.conversation as Record<string, any>;
+  }
+  if (typeof res.id === 'string' && res.id.trim()) {
+    return res;
+  }
+  return null;
+}
+
+function normalizeProjectId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'outside-of-project') return undefined;
+  return trimmed;
+}
+
 /**
  * Official Antigravity Connect HTTP+JSON ConversationService client
  * (documented in Antigravity's built-in `conversations` skill).
@@ -107,12 +125,27 @@ async function callConversationService(
 async function resolveProjectIdForConv(convId: string): Promise<string | undefined> {
   try {
     const res = await callConversationService('GetConversation', { conversationId: convId });
-    const pid = res?.conversation?.metadata?.projectId;
-    if (typeof pid === 'string' && pid.trim()) return pid.trim();
+    const conv = unwrapConversation(res);
+    if (conv) {
+      return normalizeProjectId(conv?.metadata?.projectId);
+    }
   } catch {
     // fallback to process env
   }
-  return process.env.ANTIGRAVITY_PROJECT_ID?.trim() || undefined;
+  return normalizeProjectId(process.env.ANTIGRAVITY_PROJECT_ID);
+}
+
+async function archiveConversationQuietly(convId: string | null | undefined): Promise<boolean> {
+  if (!convId || !convId.trim()) return false;
+  try {
+    await callConversationService('UpdateConversation', {
+      conversationId: convId.trim(),
+      annotations: { archived: true },
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function deleteConversationQuietly(convId: string | null | undefined): Promise<void> {
@@ -153,7 +186,7 @@ async function isQaConversationAlive(qaConvId: string): Promise<boolean> {
   if (!qaConvId || !existsSync(getTranscriptPath(qaConvId))) return false;
   try {
     const res = await callConversationService('GetConversation', { conversationId: qaConvId });
-    return Boolean(res?.conversation?.id);
+    return Boolean(unwrapConversation(res)?.id);
   } catch {
     return false;
   }
@@ -213,7 +246,7 @@ function checkTranscriptReply(qaConvId: string, afterStepIndex: number): Transcr
       const idx = typeof obj.step_index === 'number' ? obj.step_index : -1;
       if (idx <= afterStepIndex) continue;
 
-      if (obj.type === 'ERROR' || obj.status === 'ERROR') {
+      if (obj.type === 'ERROR' || obj.type === 'ERROR_MESSAGE' || obj.status === 'ERROR') {
         errorMsg =
           typeof obj.content === 'string' && obj.content.trim()
             ? obj.content.trim().slice(0, 240)
@@ -399,7 +432,11 @@ export class SideQaManager {
   private readonly configPath: string;
   private readonly sessions = new Map<string, SideQaState>();
   private readonly sessionProjectIds = new Map<string, string | undefined>();
+  private readonly sessionQaModels = new Map<string, SideQaModelTier>();
   private readonly sessionSnipFiles = new Map<string, Set<string>>();
+  private readonly archivedQaIds = new Set<string>();
+  private readonly archiveInFlight = new Map<string, Promise<void>>();
+  private readonly runStateProbes = new Map<string, { lastAt: number; idleCount: number; inFlight: boolean }>();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -518,6 +555,101 @@ export class SideQaManager {
     return fresh;
   }
 
+  private scheduleArchiveIfIdle(qaId: string, state: SideQaState): void {
+    if (!qaId || this.archivedQaIds.has(qaId) || this.archiveInFlight.has(qaId)) return;
+    if (state.qaConversationId !== qaId) return;
+    if (state.messages.some((m) => m.role === 'assistant' && m.status === 'pending')) return;
+
+    const p = (async () => {
+      if (state.qaConversationId !== qaId) return;
+      if (state.messages.some((m) => m.role === 'assistant' && m.status === 'pending')) return;
+      const ok = await archiveConversationQuietly(qaId);
+      if (ok && state.qaConversationId === qaId) {
+        this.archivedQaIds.add(qaId);
+      }
+    })().finally(() => {
+      this.archiveInFlight.delete(qaId);
+    });
+    this.archiveInFlight.set(qaId, p);
+  }
+
+  private maybeProbePendingRunState(state: SideQaState, qaId: string, msg: SideQaMessage): void {
+    const now = Date.now();
+    const probe = this.runStateProbes.get(msg.id) ?? { lastAt: 0, idleCount: 0, inFlight: false };
+    if (probe.inFlight || now - probe.lastAt < 3_500) return;
+
+    probe.inFlight = true;
+    probe.lastAt = now;
+    this.runStateProbes.set(msg.id, probe);
+
+    void callConversationService('GetConversation', { conversationId: qaId })
+      .then((res) => {
+        const conv = unwrapConversation(res);
+        if (!conv?.id) {
+          if (msg.status === 'pending') {
+            msg.status = 'error';
+            msg.error = '临时侧边问答会话已失效，请点击「重试本题」。';
+            msg.statusDetail = undefined;
+            state.updatedAt = Date.now();
+          }
+          if (state.qaConversationId === qaId) {
+            state.qaConversationId = null;
+          }
+          this.archivedQaIds.delete(qaId);
+          this.runStateProbes.delete(msg.id);
+          return;
+        }
+
+        const runState = conv?.state?.runState;
+        if (runState === 'RUN_STATE_IDLE') {
+          const afterStep = typeof msg.afterStepIndex === 'number' ? msg.afterStepIndex : -1;
+          const recheck = checkTranscriptReply(qaId, afterStep);
+          if (recheck.done && recheck.replyText) {
+            msg.text = recheck.replyText;
+            msg.status = 'done';
+            msg.statusDetail = undefined;
+            msg.error = undefined;
+            state.updatedAt = Date.now();
+            this.runStateProbes.delete(msg.id);
+            this.scheduleArchiveIfIdle(qaId, state);
+            return;
+          }
+          if (recheck.error) {
+            msg.status = 'error';
+            msg.error = recheck.error;
+            msg.statusDetail = undefined;
+            state.updatedAt = Date.now();
+            this.runStateProbes.delete(msg.id);
+            this.scheduleArchiveIfIdle(qaId, state);
+            return;
+          }
+
+          probe.idleCount += 1;
+          if (probe.idleCount >= 2 && msg.status === 'pending') {
+            msg.status = 'error';
+            msg.error = '侧边问答任务已中断或未返回内容，请点击「重试本题」或切换模型。';
+            msg.statusDetail = undefined;
+            state.updatedAt = Date.now();
+            this.runStateProbes.delete(msg.id);
+            if (state.qaConversationId === qaId) {
+              state.qaConversationId = null;
+            }
+            this.archivedQaIds.delete(qaId);
+            void deleteConversationQuietly(qaId);
+          }
+        } else {
+          probe.idleCount = 0;
+        }
+      })
+      .catch(() => {
+        // transient LS query failure; keep polling until timeout
+      })
+      .finally(() => {
+        const cur = this.runStateProbes.get(msg.id);
+        if (cur) cur.inFlight = false;
+      });
+  }
+
   getState(mainConvId: string): SideQaState {
     const state = this.getOrInitSession(mainConvId);
     const qaId = state.qaConversationId;
@@ -534,26 +666,41 @@ export class SideQaManager {
             msg.statusDetail = undefined;
             msg.error = undefined;
             state.updatedAt = Date.now();
+            this.runStateProbes.delete(msg.id);
+            this.scheduleArchiveIfIdle(qaId, state);
           } else if (check.error) {
             msg.status = 'error';
             msg.error = check.error;
             msg.statusDetail = undefined;
             state.updatedAt = Date.now();
+            this.runStateProbes.delete(msg.id);
+            this.scheduleArchiveIfIdle(qaId, state);
           } else if (!check.transcriptExists && elapsed > 25_000) {
             void deleteConversationQuietly(qaId);
+            this.archivedQaIds.delete(qaId);
+            this.runStateProbes.delete(msg.id);
             state.qaConversationId = null;
             msg.status = 'error';
             msg.error = '临时侧边问答会话启动异常，请点击「重试本题」。';
             msg.statusDetail = undefined;
             state.updatedAt = Date.now();
           } else if (elapsed > 150_000) {
+            void deleteConversationQuietly(qaId);
+            this.archivedQaIds.delete(qaId);
+            this.runStateProbes.delete(msg.id);
+            state.qaConversationId = null;
             msg.status = 'error';
             msg.error = '侧边问答响应超时，请点击「重试本题」或清空重来。';
             msg.statusDetail = undefined;
             state.updatedAt = Date.now();
-          } else if (check.statusDetail && msg.statusDetail !== check.statusDetail) {
-            msg.statusDetail = check.statusDetail;
-            state.updatedAt = Date.now();
+          } else {
+            if (check.statusDetail && msg.statusDetail !== check.statusDetail) {
+              msg.statusDetail = check.statusDetail;
+              state.updatedAt = Date.now();
+            }
+            if (check.transcriptExists && elapsed > 6_000) {
+              this.maybeProbePendingRunState(state, qaId, msg);
+            }
           }
         }
       }
@@ -572,6 +719,12 @@ export class SideQaManager {
     const prev = this.sessions.get(key);
     const oldQaId = prev?.qaConversationId;
 
+    if (prev) {
+      for (const m of prev.messages) {
+        this.runStateProbes.delete(m.id);
+      }
+    }
+
     // Immediately replace in-memory session first so UI sees instant wipe
     const next: SideQaState = {
       mainConversationId: mainConvId,
@@ -583,6 +736,7 @@ export class SideQaManager {
     };
     this.sessions.set(key, next);
     this.sessionProjectIds.delete(key);
+    this.sessionQaModels.delete(key);
 
     // Delete temporary cropped PNGs
     const snips = this.sessionSnipFiles.get(key);
@@ -607,6 +761,8 @@ export class SideQaManager {
 
     // Permanently delete the temporary background conversation from Antigravity!
     if (oldQaId) {
+      this.archivedQaIds.delete(oldQaId);
+      this.archiveInFlight.delete(oldQaId);
       await deleteConversationQuietly(oldQaId);
     }
 
@@ -722,45 +878,61 @@ export class SideQaManager {
       return state;
     }
 
-    // Branch B: Antigravity ConversationService (archived immediately on create -> invisible in sidebar,
-    // and permanently deleted via DeleteConversation on close/clear/unload!)
+    // Branch B: Antigravity ConversationService (kept unarchived while Turn 1 runs so the LS
+    // never cancels the active cascade; archived automatically on completion -> hidden from
+    // sidebar, and permanently deleted via DeleteConversation on close/clear/unload!)
     let recreated = false;
-    if (state.qaConversationId && !(await isQaConversationAlive(state.qaConversationId))) {
-      state.qaConversationId = null;
-      recreated = true;
-    }
-
-    const isFirstTurn = !state.qaConversationId;
-    const promptParts: string[] = [];
-    if (isFirstTurn) {
-      promptParts.push(SYSTEM_RULES);
-      if (recreated) {
-        const recent = priorHistory
-          .filter((m) => m.role === 'user' || (m.role === 'assistant' && m.status === 'done' && m.text))
-          .slice(-4);
-        if (recent.length > 0) {
-          const recap = recent
-            .map((m) => `${m.role === 'user' ? '此前提问' : '此前回答'}：${m.text.slice(0, 300)}`)
-            .join('\n');
-          promptParts.push(`附：此前侧边问答简略上下文：\n${recap}`);
-        }
+    if (state.qaConversationId) {
+      const pendingArchive = this.archiveInFlight.get(state.qaConversationId);
+      if (pendingArchive) {
+        await pendingArchive;
+      }
+      const prevModel = this.sessionQaModels.get(key);
+      const modelChanged = Boolean(prevModel && prevModel !== model);
+      if (modelChanged || !(await isQaConversationAlive(state.qaConversationId))) {
+        const staleId = state.qaConversationId;
+        state.qaConversationId = null;
+        this.archivedQaIds.delete(staleId);
+        this.sessionQaModels.delete(key);
+        void deleteConversationQuietly(staleId);
+        recreated = true;
       }
     }
-    if (req.filePath) {
-      const loc = req.locationLabel ? `（${req.locationLabel}）` : '';
-      promptParts.push(`当前预览文件：\`${req.filePath}\`${loc}`);
-    }
-    if (snipPath) {
-      promptParts.push(`用户框选区域截图：\`${snipPath}\`（请先用 read_file 查看该截图再回答）`);
-    }
-    if (userMsg.quote) {
-      promptParts.push(`用户选中/框选摘录：\n\`\`\`\n${userMsg.quote}\n\`\`\``);
-    }
-    promptParts.push(`用户提问：${question}`);
-    const fullPrompt = promptParts.join('\n\n');
 
-    let projectId = this.sessionProjectIds.get(key);
-    if (projectId === undefined) {
+    const buildPrompt = (includeSystem: boolean, includeRecap: boolean): string => {
+      const parts: string[] = [];
+      if (includeSystem) {
+        parts.push(SYSTEM_RULES);
+        if (includeRecap) {
+          const recent = priorHistory
+            .filter((m) => m.role === 'user' || (m.role === 'assistant' && m.status === 'done' && m.text))
+            .slice(-4);
+          if (recent.length > 0) {
+            const recap = recent
+              .map((m) => `${m.role === 'user' ? '此前提问' : '此前回答'}：${m.text.slice(0, 300)}`)
+              .join('\n');
+            parts.push(`附：此前侧边问答简略上下文：\n${recap}`);
+          }
+        }
+      }
+      if (req.filePath) {
+        const loc = req.locationLabel ? `（${req.locationLabel}）` : '';
+        parts.push(`当前预览文件：\`${req.filePath}\`${loc}`);
+      }
+      if (snipPath) {
+        parts.push(`用户框选区域截图：\`${snipPath}\`（请先用 read_file 查看该截图再回答）`);
+      }
+      if (userMsg.quote) {
+        parts.push(`用户选中/框选摘录：\n\`\`\`\n${userMsg.quote}\n\`\`\``);
+      }
+      parts.push(`用户提问：${question}`);
+      return parts.join('\n\n');
+    };
+
+    let projectId: string | undefined;
+    if (this.sessionProjectIds.has(key)) {
+      projectId = this.sessionProjectIds.get(key);
+    } else {
       projectId = await resolveProjectIdForConv(req.mainConversationId);
       this.sessionProjectIds.set(key, projectId);
     }
@@ -771,25 +943,20 @@ export class SideQaManager {
         title,
         model,
         tags: [SIDE_QA_TAG],
-        prompt: [{ text: fullPrompt }],
+        prompt: [{ text: buildPrompt(true, recreated || priorHistory.length > 0) }],
       };
       if (projectId) createBody.projectId = projectId;
 
       const created = await callConversationService('CreateConversation', createBody);
-      const newId = String(created?.conversation?.id || '').trim();
+      const newId = String(unwrapConversation(created)?.id || '').trim();
       if (!newId) {
         throw new Error('未能创建临时侧边问答会话');
       }
-      // Archive IMMEDIATELY so it NEVER shows up in `项目列表` OR `会话列表`!
-      try {
-        await callConversationService('UpdateConversation', {
-          conversationId: newId,
-          annotations: { archived: true },
-        });
-      } catch {
-        // non-fatal; DeleteConversation will still remove it on close
-      }
+      // NOTE: Do NOT call UpdateConversation({ archived: true }) while Turn 1 is running —
+      // Antigravity cancels an active cascade when archived during execution.
+      // `scheduleArchiveIfIdle()` archives it once Turn 1 completes.
       state.qaConversationId = newId;
+      this.sessionQaModels.set(key, model);
       assistantMsg.afterStepIndex = -1;
     };
 
@@ -797,19 +964,30 @@ export class SideQaManager {
       if (!state.qaConversationId) {
         await startFreshHidden();
       } else {
-        const watermark = getLatestStepIndex(state.qaConversationId);
+        const activeQaId = state.qaConversationId;
+        const pendingArchive = this.archiveInFlight.get(activeQaId);
+        if (pendingArchive) {
+          await pendingArchive;
+        }
+        const watermark = getLatestStepIndex(activeQaId);
         assistantMsg.afterStepIndex = watermark;
         try {
-          const sent = execAgentApiSendMessage(state.qaConversationId, fullPrompt, projectId);
+          const sent = execAgentApiSendMessage(activeQaId, buildPrompt(false, false), projectId);
           if (sent?.error) {
-            await deleteConversationQuietly(state.qaConversationId);
             state.qaConversationId = null;
+            this.archivedQaIds.delete(activeQaId);
+            this.sessionQaModels.delete(key);
+            await deleteConversationQuietly(activeQaId);
+            recreated = true;
             await startFreshHidden();
           }
         } catch {
           // If send-message fails (e.g., project mismatch or vanished thread), cleanly recreate hidden thread!
-          await deleteConversationQuietly(state.qaConversationId);
           state.qaConversationId = null;
+          this.archivedQaIds.delete(activeQaId);
+          this.sessionQaModels.delete(key);
+          await deleteConversationQuietly(activeQaId);
+          recreated = true;
           await startFreshHidden();
         }
       }

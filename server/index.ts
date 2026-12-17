@@ -112,7 +112,7 @@ let cachedClientWorkspaceDirs: string[] = [];
 const server = new Server(
   {
     name: 'file-preview',
-    version: '2.8.2',
+    version: '2.8.3',
   },
   {
     capabilities: {
