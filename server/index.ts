@@ -112,7 +112,7 @@ let cachedClientWorkspaceDirs: string[] = [];
 const server = new Server(
   {
     name: 'file-preview',
-    version: '2.8.3',
+    version: '2.8.4',
   },
   {
     capabilities: {
@@ -510,6 +510,18 @@ const TOOLS = [
       type: 'object',
       properties: {
         model: { type: 'string', enum: ['flash', 'pro', 'flash_lite'] },
+        conversationId: { type: 'string' },
+      },
+    },
+    _meta: APP_ONLY_META,
+  },
+  {
+    name: 'app_qa_cancel',
+    title: 'Stop an in-flight side-pane Q&A turn without clearing history',
+    description: 'Internal app tool: cancel a pending side-pane Q&A reply for the current conversation.',
+    inputSchema: {
+      type: 'object',
+      properties: {
         conversationId: { type: 'string' },
       },
     },
@@ -1009,6 +1021,11 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             ? args.model
             : undefined;
         return okResult('ok', (await qaManager.reset(conversationId, model)) as unknown as Record<string, unknown>);
+      }
+
+      case 'app_qa_cancel': {
+        if (!conversationId) return errorResult('未绑定对话');
+        return okResult('ok', (await qaManager.cancel(conversationId)) as unknown as Record<string, unknown>);
       }
 
       case 'app_qa_config': {

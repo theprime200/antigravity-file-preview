@@ -782,6 +782,16 @@ async function handleApi(url: URL, req: IncomingMessage, res: ServerResponse): P
     return sendJson(res, 200, await qaManager.reset(targetConv, model));
   }
 
+  if (pathname === '/api/qa-cancel' && req.method === 'POST') {
+    if (!validatePostToken(req, url)) {
+      return sendJson(res, 401, { error: 'unauthorized' });
+    }
+    const body = await readJsonBody(req).catch(() => ({} as Record<string, any>));
+    const targetConv = (typeof body.conversationId === 'string' && body.conversationId.trim()) || convId;
+    if (!targetConv) return sendJson(res, 403, { error: '未绑定对话' });
+    return sendJson(res, 200, await qaManager.cancel(targetConv));
+  }
+
   if (pathname === '/api/qa-config') {
     if (req.method === 'GET') {
       return sendJson(res, 200, qaManager.getPublicConfig());

@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { saveConversationSnip } from './assets-helper.js';
 import { resolveAppDataRoot } from './transcript-scanner.js';
@@ -220,12 +220,27 @@ interface TranscriptReplyCheck {
   error?: string;
   statusDetail?: string;
   transcriptExists: boolean;
+  latestStepIndex: number;
+  toolCallCount: number;
+  lastActivityAt?: number;
 }
 
 function checkTranscriptReply(qaConvId: string, afterStepIndex: number): TranscriptReplyCheck {
   const p = getTranscriptPath(qaConvId);
   if (!existsSync(p)) {
-    return { done: false, statusDetail: '正在启动临时侧边问答...', transcriptExists: false };
+    return {
+      done: false,
+      statusDetail: '正在启动临时侧边问答...',
+      transcriptExists: false,
+      latestStepIndex: afterStepIndex,
+      toolCallCount: 0,
+    };
+  }
+  let fileMtime: number | undefined;
+  try {
+    fileMtime = statSync(p).mtimeMs;
+  } catch {
+    fileMtime = undefined;
   }
   try {
     const raw = readFileSync(p, 'utf8');
@@ -233,6 +248,9 @@ function checkTranscriptReply(qaConvId: string, afterStepIndex: number): Transcr
     let latestDetail = '正在思考中...';
     let finalReply: string | undefined;
     let errorMsg: string | undefined;
+    let latestStepIndex = afterStepIndex;
+    let toolCallCount = 0;
+    let lastActivityAt = fileMtime;
 
     for (const line of lines) {
       const trimmed = line.trim();
@@ -246,7 +264,20 @@ function checkTranscriptReply(qaConvId: string, afterStepIndex: number): Transcr
       const idx = typeof obj.step_index === 'number' ? obj.step_index : -1;
       if (idx <= afterStepIndex) continue;
 
-      if (obj.type === 'ERROR' || obj.type === 'ERROR_MESSAGE' || obj.status === 'ERROR') {
+      if (idx > latestStepIndex) {
+        latestStepIndex = idx;
+      }
+      if (typeof obj.created_at === 'string') {
+        const ts = Date.parse(obj.created_at);
+        if (Number.isFinite(ts) && (!lastActivityAt || ts > lastActivityAt)) {
+          lastActivityAt = ts;
+        }
+      }
+
+      // Only treat top-level fatal error records as turn failures; individual tool
+      // steps (`GENERIC` / tool result with `status === 'ERROR'`, e.g. a transient
+      // `search_web` network EOF) are recoverable by the model on subsequent steps.
+      if (obj.type === 'ERROR' || obj.type === 'ERROR_MESSAGE') {
         errorMsg =
           typeof obj.content === 'string' && obj.content.trim()
             ? obj.content.trim().slice(0, 240)
@@ -254,15 +285,18 @@ function checkTranscriptReply(qaConvId: string, afterStepIndex: number): Transcr
       } else if (obj.type === 'PLANNER_RESPONSE') {
         const hasTools = Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0;
         if (hasTools) {
+          toolCallCount += 1;
           const toolNames = obj.tool_calls
             .map((tc: any) => String(tc?.name || tc?.function?.name || ''))
             .filter(Boolean);
-          if (toolNames.some((n: string) => /read_file/i.test(n))) {
-            latestDetail = '正在查看文件/选区截图...';
+          if (toolNames.some((n: string) => /search_web|web_search/i.test(n))) {
+            latestDetail = `正在联网核查（第 ${toolCallCount} 步）...`;
+          } else if (toolNames.some((n: string) => /read_file/i.test(n))) {
+            latestDetail = `正在读取文件/选区截图（第 ${toolCallCount} 步）...`;
           } else if (toolNames.length > 0) {
-            latestDetail = `正在调用工具 (${toolNames[0]})...`;
+            latestDetail = `正在调用工具 ${toolNames[0]}（第 ${toolCallCount} 步）...`;
           } else {
-            latestDetail = '正在分析中...';
+            latestDetail = `正在分析中（第 ${toolCallCount} 步）...`;
           }
           finalReply = undefined;
           errorMsg = undefined;
@@ -274,20 +308,51 @@ function checkTranscriptReply(qaConvId: string, afterStepIndex: number): Transcr
           finalReply = obj.content.trim();
           errorMsg = undefined;
         } else if (obj.thinking) {
-          latestDetail = '正在深度推理...';
+          latestDetail =
+            toolCallCount > 0
+              ? `已完成 ${toolCallCount} 步检索/分析，正在整理回答...`
+              : '正在深度推理...';
         }
       }
     }
 
     if (finalReply !== undefined) {
-      return { done: true, replyText: finalReply, transcriptExists: true };
+      return {
+        done: true,
+        replyText: finalReply,
+        transcriptExists: true,
+        latestStepIndex,
+        toolCallCount,
+        lastActivityAt,
+      };
     }
     if (errorMsg) {
-      return { done: false, error: errorMsg, transcriptExists: true };
+      return {
+        done: false,
+        error: errorMsg,
+        transcriptExists: true,
+        latestStepIndex,
+        toolCallCount,
+        lastActivityAt,
+      };
     }
-    return { done: false, statusDetail: latestDetail, transcriptExists: true };
+    return {
+      done: false,
+      statusDetail: latestDetail,
+      transcriptExists: true,
+      latestStepIndex,
+      toolCallCount,
+      lastActivityAt,
+    };
   } catch {
-    return { done: false, statusDetail: '正在读取回复...', transcriptExists: true };
+    return {
+      done: false,
+      statusDetail: '正在读取回复...',
+      transcriptExists: true,
+      latestStepIndex: afterStepIndex,
+      toolCallCount: 0,
+      lastActivityAt: fileMtime,
+    };
   }
 }
 
@@ -304,11 +369,37 @@ function buildDirectUserText(msg: SideQaMessage): string {
   return parts.join('\n\n');
 }
 
+function createCombinedAbortSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
+  const onAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onAbort);
+      }
+    },
+  };
+}
+
 async function callDirectOpenAiCompat(
   cfg: SideQaProviderConfig,
   history: SideQaMessage[],
   latestUser: SideQaMessage,
   imageDataUrl?: string,
+  abortSignal?: AbortSignal,
 ): Promise<string> {
   const base = (cfg.baseUrl || 'http://127.0.0.1:11434/v1').replace(/\/+$/, '');
   const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
@@ -341,13 +432,20 @@ async function callDirectOpenAiCompat(
     headers.Authorization = `Bearer ${cfg.apiKey.trim()}`;
   }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ model, messages, temperature: 0.3 }),
-    signal: AbortSignal.timeout(90_000),
-  });
-  const raw = await res.text();
+  const { signal, cleanup } = createCombinedAbortSignal(180_000, abortSignal);
+  let res: Response;
+  let raw: string;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ model, messages, temperature: 0.3 }),
+      signal,
+    });
+    raw = await res.text();
+  } finally {
+    cleanup();
+  }
   if (!res.ok) {
     throw new Error(`直连模型接口返回 HTTP ${res.status}: ${raw.slice(0, 200)}`);
   }
@@ -366,6 +464,7 @@ async function callDirectGemini(
   history: SideQaMessage[],
   latestUser: SideQaMessage,
   imageDataUrl?: string,
+  abortSignal?: AbortSignal,
 ): Promise<string> {
   const apiKey = cfg.apiKey?.trim();
   if (!apiKey) {
@@ -393,16 +492,23 @@ async function callDirectGemini(
   }
   contents.push({ role: 'user', parts: latestParts });
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      system_instruction: { parts: [{ text: SYSTEM_RULES }] },
-      contents,
-    }),
-    signal: AbortSignal.timeout(90_000),
-  });
-  const raw = await res.text();
+  const { signal, cleanup } = createCombinedAbortSignal(180_000, abortSignal);
+  let res: Response;
+  let raw: string;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: SYSTEM_RULES }] },
+        contents,
+      }),
+      signal,
+    });
+    raw = await res.text();
+  } finally {
+    cleanup();
+  }
   if (!res.ok) {
     throw new Error(`Gemini API 返回 HTTP ${res.status}: ${raw.slice(0, 200)}`);
   }
@@ -415,12 +521,16 @@ async function callDirectGemini(
   throw new Error('Gemini API 未返回有效回复');
 }
 
+const STARTUP_NO_TRANSCRIPT_MS = 30_000;
+const STALL_NO_ACTIVITY_MS = 180_000;
+const HARD_MAX_ELAPSED_MS = 600_000;
+
 /**
  * Truly Ephemeral, Invisible, Auto-Deleting Side-Pane Q&A Manager.
  *
  * Uses Antigravity's official `product.v1.ConversationService` API:
- * - On ask: creates temporary conversation with tag `file-preview-side-qa` and IMMEDIATELY
- *   sets `annotations.archived = true` so it NEVER appears in `项目列表` OR `会话列表`!
+ * - On ask: creates temporary conversation with tag `file-preview-side-qa`; archives after
+ *   turn completion so it NEVER appears in `项目列表` OR `会话列表`!
  * - On close/clear/unload/switch: calls `DeleteConversation` to permanently remove the
  *   temporary conversation and unlinks all temporary `snip_*.png` files.
  * - On startup: sweeps any orphaned `file-preview-side-qa` conversations left over from crashes.
@@ -437,6 +547,8 @@ export class SideQaManager {
   private readonly archivedQaIds = new Set<string>();
   private readonly archiveInFlight = new Map<string, Promise<void>>();
   private readonly runStateProbes = new Map<string, { lastAt: number; idleCount: number; inFlight: boolean }>();
+  private readonly msgProgress = new Map<string, { lastStepIndex: number; lastActivityAt: number; lastRunningAt: number }>();
+  private readonly directAborts = new Map<string, AbortController>();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -597,6 +709,7 @@ export class SideQaManager {
           }
           this.archivedQaIds.delete(qaId);
           this.runStateProbes.delete(msg.id);
+          this.msgProgress.delete(msg.id);
           return;
         }
 
@@ -611,6 +724,7 @@ export class SideQaManager {
             msg.error = undefined;
             state.updatedAt = Date.now();
             this.runStateProbes.delete(msg.id);
+            this.msgProgress.delete(msg.id);
             this.scheduleArchiveIfIdle(qaId, state);
             return;
           }
@@ -620,6 +734,7 @@ export class SideQaManager {
             msg.statusDetail = undefined;
             state.updatedAt = Date.now();
             this.runStateProbes.delete(msg.id);
+            this.msgProgress.delete(msg.id);
             this.scheduleArchiveIfIdle(qaId, state);
             return;
           }
@@ -631,6 +746,7 @@ export class SideQaManager {
             msg.statusDetail = undefined;
             state.updatedAt = Date.now();
             this.runStateProbes.delete(msg.id);
+            this.msgProgress.delete(msg.id);
             if (state.qaConversationId === qaId) {
               state.qaConversationId = null;
             }
@@ -639,6 +755,12 @@ export class SideQaManager {
           }
         } else {
           probe.idleCount = 0;
+          if (runState === 'RUN_STATE_RUNNING') {
+            const prog = this.msgProgress.get(msg.id);
+            if (prog) {
+              prog.lastRunningAt = Date.now();
+            }
+          }
         }
       })
       .catch(() => {
@@ -655,48 +777,84 @@ export class SideQaManager {
     const qaId = state.qaConversationId;
 
     if (state.provider === 'antigravity' && qaId) {
+      const now = Date.now();
       for (const msg of state.messages) {
         if (msg.role === 'assistant' && msg.status === 'pending') {
           const afterStep = typeof msg.afterStepIndex === 'number' ? msg.afterStepIndex : -1;
           const check = checkTranscriptReply(qaId, afterStep);
-          const elapsed = Date.now() - msg.createdAt;
+          const elapsed = now - msg.createdAt;
+          let prog = this.msgProgress.get(msg.id);
+          if (!prog) {
+            prog = {
+              lastStepIndex: afterStep,
+              lastActivityAt: msg.createdAt,
+              lastRunningAt: msg.createdAt,
+            };
+            this.msgProgress.set(msg.id, prog);
+          }
+          if (check.latestStepIndex > prog.lastStepIndex) {
+            prog.lastStepIndex = check.latestStepIndex;
+            prog.lastActivityAt = Math.max(prog.lastActivityAt, check.lastActivityAt ?? now);
+          }
+          if (check.lastActivityAt && check.lastActivityAt > prog.lastActivityAt) {
+            prog.lastActivityAt = check.lastActivityAt;
+          }
+
           if (check.done && check.replyText) {
             msg.text = check.replyText;
             msg.status = 'done';
             msg.statusDetail = undefined;
             msg.error = undefined;
-            state.updatedAt = Date.now();
+            state.updatedAt = now;
             this.runStateProbes.delete(msg.id);
+            this.msgProgress.delete(msg.id);
             this.scheduleArchiveIfIdle(qaId, state);
           } else if (check.error) {
             msg.status = 'error';
             msg.error = check.error;
             msg.statusDetail = undefined;
-            state.updatedAt = Date.now();
+            state.updatedAt = now;
             this.runStateProbes.delete(msg.id);
+            this.msgProgress.delete(msg.id);
             this.scheduleArchiveIfIdle(qaId, state);
-          } else if (!check.transcriptExists && elapsed > 25_000) {
+          } else if (!check.transcriptExists && elapsed > STARTUP_NO_TRANSCRIPT_MS) {
             void deleteConversationQuietly(qaId);
             this.archivedQaIds.delete(qaId);
             this.runStateProbes.delete(msg.id);
+            this.msgProgress.delete(msg.id);
             state.qaConversationId = null;
             msg.status = 'error';
             msg.error = '临时侧边问答会话启动异常，请点击「重试本题」。';
             msg.statusDetail = undefined;
-            state.updatedAt = Date.now();
-          } else if (elapsed > 150_000) {
+            state.updatedAt = now;
+          } else if (elapsed > HARD_MAX_ELAPSED_MS) {
             void deleteConversationQuietly(qaId);
             this.archivedQaIds.delete(qaId);
             this.runStateProbes.delete(msg.id);
+            this.msgProgress.delete(msg.id);
             state.qaConversationId = null;
             msg.status = 'error';
-            msg.error = '侧边问答响应超时，请点击「重试本题」或清空重来。';
+            msg.error = '侧边问答任务已超过 10 分钟上限，已自动中止；重型全文任务建议发送到左侧主对话处理。';
             msg.statusDetail = undefined;
-            state.updatedAt = Date.now();
+            state.updatedAt = now;
+          } else if (now - prog.lastActivityAt > STALL_NO_ACTIVITY_MS) {
+            void deleteConversationQuietly(qaId);
+            this.archivedQaIds.delete(qaId);
+            this.runStateProbes.delete(msg.id);
+            this.msgProgress.delete(msg.id);
+            state.qaConversationId = null;
+            msg.status = 'error';
+            msg.error = '侧边问答已超过 3 分钟无新进展，已自动中止，请点击「重试本题」或清空重来。';
+            msg.statusDetail = undefined;
+            state.updatedAt = now;
           } else {
-            if (check.statusDetail && msg.statusDetail !== check.statusDetail) {
-              msg.statusDetail = check.statusDetail;
-              state.updatedAt = Date.now();
+            const baseDetail = check.statusDetail || '正在思考中...';
+            const elapsedBuckets = Math.floor(elapsed / 5_000) * 5;
+            const decorated =
+              elapsedBuckets >= 10 ? `${baseDetail}（已耗时 ${elapsedBuckets}s）` : baseDetail;
+            if (msg.statusDetail !== decorated) {
+              msg.statusDetail = decorated;
+              state.updatedAt = now;
             }
             if (check.transcriptExists && elapsed > 6_000) {
               this.maybeProbePendingRunState(state, qaId, msg);
@@ -706,6 +864,41 @@ export class SideQaManager {
       }
     }
 
+    return state;
+  }
+
+  /**
+   * Manually stop an in-flight side Q&A turn without clearing conversation history.
+   */
+  async cancel(mainConvId: string): Promise<SideQaState> {
+    const key = sanitizeConvId(mainConvId);
+    const state = this.getOrInitSession(mainConvId);
+    const oldQaId = state.qaConversationId;
+
+    for (const msg of state.messages) {
+      if (msg.role === 'assistant' && msg.status === 'pending') {
+        msg.status = 'error';
+        msg.error = '已手动停止本次回答。';
+        msg.statusDetail = undefined;
+        this.runStateProbes.delete(msg.id);
+        this.msgProgress.delete(msg.id);
+        const ac = this.directAborts.get(msg.id);
+        if (ac) {
+          this.directAborts.delete(msg.id);
+          ac.abort(new Error('已手动停止本次回答。'));
+        }
+      }
+    }
+
+    if (state.provider === 'antigravity' && oldQaId) {
+      state.qaConversationId = null;
+      this.archivedQaIds.delete(oldQaId);
+      this.archiveInFlight.delete(oldQaId);
+      this.sessionQaModels.delete(key);
+      await deleteConversationQuietly(oldQaId);
+    }
+
+    state.updatedAt = Date.now();
     return state;
   }
 
@@ -722,6 +915,12 @@ export class SideQaManager {
     if (prev) {
       for (const m of prev.messages) {
         this.runStateProbes.delete(m.id);
+        this.msgProgress.delete(m.id);
+        const ac = this.directAborts.get(m.id);
+        if (ac) {
+          this.directAborts.delete(m.id);
+          ac.abort(new Error('已清空对话'));
+        }
       }
     }
 
@@ -851,14 +1050,16 @@ export class SideQaManager {
           ? req.base64Png
           : `data:image/png;base64,${req.base64Png}`
         : undefined;
+      const ac = new AbortController();
+      this.directAborts.set(assistantMsg.id, ac);
       const runDirect =
         cfg.provider === 'gemini'
-          ? callDirectGemini(cfg, priorHistory, userMsg, imgUrl)
-          : callDirectOpenAiCompat(cfg, priorHistory, userMsg, imgUrl);
+          ? callDirectGemini(cfg, priorHistory, userMsg, imgUrl, ac.signal)
+          : callDirectOpenAiCompat(cfg, priorHistory, userMsg, imgUrl, ac.signal);
 
       void runDirect
         .then((reply) => {
-          if (state.messages.includes(assistantMsg)) {
+          if (state.messages.includes(assistantMsg) && assistantMsg.status === 'pending') {
             assistantMsg.text = reply;
             assistantMsg.status = 'done';
             assistantMsg.statusDetail = undefined;
@@ -867,12 +1068,15 @@ export class SideQaManager {
           }
         })
         .catch((err) => {
-          if (state.messages.includes(assistantMsg)) {
+          if (state.messages.includes(assistantMsg) && assistantMsg.status === 'pending') {
             assistantMsg.status = 'error';
             assistantMsg.statusDetail = undefined;
             assistantMsg.error = err instanceof Error ? err.message : String(err);
             state.updatedAt = Date.now();
           }
+        })
+        .finally(() => {
+          this.directAborts.delete(assistantMsg.id);
         });
 
       return state;

@@ -192,7 +192,7 @@ export class McpAppBridge {
     }
 
     // 3. MCP App iframe mode
-    const app = new App({ name: 'File Preview Studio', version: '2.8.3' }, {});
+    const app = new App({ name: 'File Preview Studio', version: '2.8.4' }, {});
     this.app = app;
     this.mode = 'mcp';
 
@@ -462,6 +462,14 @@ export class McpAppBridge {
       return this.postSidecarJson<T>('/api/qa-reset', model ? { model } : {});
     }
     return this.callTool<T>('app_qa_reset', model ? { model } : {});
+  }
+
+  async cancelSideQa<T = Record<string, unknown>>(): Promise<T> {
+    if (!this.connected) throw new Error('未连接到 Antigravity 插件宿主');
+    if (this.mode === 'sidecar') {
+      return this.postSidecarJson<T>('/api/qa-cancel', {});
+    }
+    return this.callTool<T>('app_qa_cancel', {});
   }
 
   /**

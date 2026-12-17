@@ -330,12 +330,31 @@ export function createSideQaPanel(options: SideQaPanelOptions): SideQaPanelContr
         `;
       } else {
         if (msg.status === 'pending') {
-          wrap.innerHTML = `
-            <div class="fp-qa-thinking">
-              <span class="fp-qa-spinner"></span>
-              <span>${escapeHtml(msg.statusDetail || '正在思考中...')}</span>
-            </div>
-          `;
+          const thinkingRow = document.createElement('div');
+          thinkingRow.className = 'fp-qa-thinking';
+
+          const mainPart = document.createElement('div');
+          mainPart.className = 'fp-qa-thinking-main';
+          const spinner = document.createElement('span');
+          spinner.className = 'fp-qa-spinner';
+          const statusSpan = document.createElement('span');
+          statusSpan.textContent = msg.statusDetail || '正在思考中...';
+          mainPart.append(spinner, statusSpan);
+
+          const stopBtn = document.createElement('button');
+          stopBtn.type = 'button';
+          stopBtn.className = 'fp-qa-mini-btn fp-qa-stop-btn';
+          stopBtn.title = '立即停止本次侧边问答（保留已有问答记录）';
+          stopBtn.textContent = '■ 停止';
+          stopBtn.onclick = () => {
+            if (stopBtn.disabled) return;
+            stopBtn.disabled = true;
+            stopBtn.textContent = '停止中…';
+            void cancelPendingQuestion();
+          };
+
+          thinkingRow.append(mainPart, stopBtn);
+          wrap.appendChild(thinkingRow);
         } else if (msg.status === 'error') {
           const errDiv = document.createElement('div');
           errDiv.className = 'fp-qa-error';
@@ -500,6 +519,23 @@ export function createSideQaPanel(options: SideQaPanelOptions): SideQaPanelContr
       requestAnimationFrame(() => {
         elMessages.scrollTop = elMessages.scrollHeight;
       });
+    }
+  };
+
+  const cancelPendingQuestion = async () => {
+    if (destroyed) return;
+    if (!bridge.canCallServerTools() || !bridge.getConversationId()) return;
+    stopPolling();
+    try {
+      const nextState = await bridge.cancelSideQa<SideQaState>();
+      if (destroyed) return;
+      state = nextState;
+      lastRenderedSig = '';
+      renderMessages();
+      emitMeta();
+      onToast('已停止本次侧边问答');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '停止失败');
     }
   };
 
